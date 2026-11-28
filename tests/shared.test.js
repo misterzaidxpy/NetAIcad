@@ -168,6 +168,7 @@ test('section and button helpers classify EN and PT-BR Netacad labels', () => {
   assert.equal(isGradedSectionName('36.6.3 Questionário sobre Solucionar Problemas'), true);
   assert.equal(isGradedSectionName('Module 5 Quiz'), true);
   assert.equal(isGradedSectionName('36.1.6 Verifique a sua compreensão'), false);
+  assert.equal(isGradedSectionName('36.2.4 Verifique sua compreensão - Problemas da camada física'), false);
   assert.equal(isGradedSectionName('Check Your Understanding'), false);
 
   assert.equal(isSurveyOrFinalExamName('Pesquisa de Fim do Curso'), true);

@@ -369,6 +369,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (request.action === 'robustClickCdp') {
         const result = await handleRobustClickCdp(sender.tab.id, request.x, request.y);
         sendResponse(result);
+        return;
+      }
+      if (request.action === 'refocusOriginTab') {
+        if (sender.tab && sender.tab.id) {
+          try {
+            await chrome.tabs.update(sender.tab.id, { active: true });
+          } catch {
+            // Ignore refocus error if tab was closed.
+          }
+        }
+        sendResponse({ success: true });
       }
     } catch (error) {
       sendResponse({ success: false, error: error.message });

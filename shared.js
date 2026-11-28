@@ -218,7 +218,7 @@ function isLabOrPracticeName(name) {
 
 function isGradedSectionName(name) {
   const trimmed = (name || '').trim();
-  if (/verifique\s+a\s+sua\s+compreens[ãa]o|check\s+your\s+understanding/i.test(trimmed)) {
+  if (/verifique\s+(?:a\s+)?sua\s+compreens[ãa]o|check\s+your\s+understanding/i.test(trimmed)) {
     return false;
   }
   return /\b(?:quiz|exam|exame|checkpoint|ponto\s+de\s+verifica[çc][ãa]o|assessment|avalia[çc][ãa]o|test|teste|question[áa]rio)\b/i.test(trimmed);

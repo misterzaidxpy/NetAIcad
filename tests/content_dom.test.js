@@ -197,6 +197,7 @@ function makeDoc({ title = '', bodyChildren = [], defaultView = null } = {}) {
     readyState: 'loading',
     addEventListener() {},
     defaultView,
+    documentElement: { scrollTop: 0 },
     body: null,
     querySelector(sel) {
       return this.body ? queryAll(this.body, sel, false)[0] || null : null;
@@ -240,6 +241,7 @@ function loadContentContext({ topDoc }) {
     clearTimeout,
     requestAnimationFrame: (cb) => setTimeout(cb, 0),
     MutationObserver: class { observe() {} },
+    Event: class { constructor(type) { this.type = type; } },
     RegExp,
     Array,
     Set,
@@ -487,4 +489,144 @@ test('outline helpers match "Módulo 36" and exclude Pesquisa de Fim do Curso', 
   assert.equal(topics.length, 1);
   assert.equal(topics[0].number, '36.1');
   assert.equal(topics[0].name, 'O Processo de Solução de Problemas');
+});
+
+test('getSectionContainerForHeading resolves mcq-view root and excludes feedback button from submit buttons', () => {
+  const jsHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete' });
+  const headingView = makeElement({
+    tagName: 'HEADING-VIEW',
+    attrs: { headingtitle: 'Pergunta 1' },
+    children: [jsHeading],
+  });
+  const enviarBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'btn-text btn__action js-btn-action is-disabled',
+    attrs: { 'aria-label': 'Enviar Your answer will be submitted' },
+    textContent: 'Enviar',
+    disabled: true,
+  });
+  const feedbackBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'btn-text btn__action btn__feedback js-btn-feedback is-disabled',
+    attrs: { 'aria-label': 'Mostrar feedback' },
+    textContent: 'Mostrar feedback',
+    disabled: true,
+  });
+  const mcqView = makeElement({
+    tagName: 'MCQ-VIEW',
+    children: [
+      makeElement({
+        tagName: 'DIV',
+        className: 'component__inner mcq__inner',
+        children: [
+          makeElement({
+            tagName: 'DIV',
+            className: 'component__header-container',
+            children: [
+              makeElement({
+                tagName: 'BASE-VIEW',
+                children: [
+                  makeElement({
+                    tagName: 'DIV',
+                    className: 'component__header-inner mcq__header-inner',
+                    children: [
+                      makeElement({ tagName: 'DIV', className: 'component__title mcq__title', children: [headingView] }),
+                      makeElement({
+                        tagName: 'DIV',
+                        className: 'component__content',
+                        textContent: 'O que NÃO é considerado um problema da camada física?',
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            ],
+          }),
+          makeElement({
+            tagName: 'DIV',
+            className: 'component__widget mcq__widget',
+            children: [
+              makeElement({
+                tagName: 'DIV',
+                className: 'mcq__item',
+                children: [
+                  makeElement({ tagName: 'INPUT', type: 'radio', name: 'q1' }),
+                  makeElement({ tagName: 'LABEL', className: 'mcq__item-label', textContent: 'configuração Sem Fio' }),
+                ],
+              }),
+            ],
+          }),
+          makeElement({
+            tagName: 'BUTTONS-VIEW',
+            children: [enviarBtn, feedbackBtn],
+          }),
+        ],
+      }),
+    ],
+  });
+
+  const topDoc = makeDoc({ bodyChildren: [mcqView] });
+  const ctx = loadContentContext({ topDoc });
+
+  const section = ctx.getSectionContainerForHeading(jsHeading);
+  assert.equal(section.length, 1);
+  assert.equal(section[0], mcqView);
+  assert.equal(ctx.classifySection('Pergunta 1', section), 'selfCheck');
+
+  const submitBtns = ctx.findActionSubmitButtons(section);
+  assert.equal(submitBtns.length, 1);
+  assert.equal(submitBtns[0], enviarBtn);
+});
+
+test('classifySection detects Packet Tracer download resource sections as "resource"', () => {
+  const jsHeading = makeElement({
+    tagName: 'DIV',
+    className: 'js-heading is-incomplete',
+    textContent: '36.3.3 Packet Tracer - Solucionar problemas de uma conexão sem fio',
+  });
+  const downloadBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'btn-text',
+    children: [
+      makeElement({ tagName: 'MATERIAL-ICON', textContent: 'file_download' }),
+      makeElement({ tagName: 'SPAN', textContent: 'Solucionar problemas de uma conexão sem fio' }),
+    ],
+  });
+  const pkaLink = makeElement({
+    tagName: 'A',
+    attrs: { href: '/assets/lab.pka', download: '' },
+    textContent: 'Download PKA',
+  });
+
+  const block = makeElement({ tagName: 'DIV', className: 'block', children: [jsHeading, downloadBtn, pkaLink] });
+  const topDoc = makeDoc({ bodyChildren: [block] });
+  const ctx = loadContentContext({ topDoc });
+
+  const section = [jsHeading, downloadBtn, pkaLink];
+  assert.equal(ctx.classifySection('36.3.3 Packet Tracer - Solucionar problemas de uma conexão sem fio', section), 'resource');
+  assert.equal(ctx.getResourceTriggersInSection(section).length, 2);
+});
+
+test('handleVideoSection mutes, seeks to end, and dispatches timeupdate and ended events', async () => {
+  const dispatched = [];
+  const videoEl = makeElement({ tagName: 'VIDEO' });
+  videoEl.duration = 120;
+  videoEl.currentTime = 0;
+  videoEl.muted = false;
+  videoEl.play = () => Promise.resolve();
+  videoEl.dispatchEvent = (evt) => {
+    dispatched.push(evt.type);
+    return true;
+  };
+
+  const mediaContainer = makeElement({ tagName: 'MEDIA-VIEW', children: [videoEl] });
+  const topDoc = makeDoc({ bodyChildren: [mediaContainer] });
+  const ctx = loadContentContext({ topDoc });
+
+  const handled = await ctx.handleVideoSection([mediaContainer]);
+  assert.equal(handled, true);
+  assert.equal(videoEl.muted, true);
+  assert.equal(videoEl.currentTime, 119.75);
+  assert.equal(dispatched.includes('timeupdate'), true);
+  assert.equal(dispatched.includes('ended'), true);
 });

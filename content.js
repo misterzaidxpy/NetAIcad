@@ -1549,7 +1549,50 @@ function getHeadingText(heading) {
   return '';
 }
 
+const COMPONENT_VIEW_TAGS = new Set([
+  'MCQ-VIEW',
+  'CHECK-VIEW',
+  'MEDIA-VIEW',
+  'ACCORDION-VIEW',
+  'TABS-VIEW',
+  'MATCHING-VIEW',
+  'HOTGRAPHIC-VIEW',
+  'NARRATIVE-VIEW',
+]);
+
+function isHeaderOrTitleContainer(el) {
+  const tag = el && el.tagName ? el.tagName.toUpperCase() : '';
+  if (tag === 'BASE-VIEW' || tag === 'HEADING-VIEW') return true;
+  const cls = (el && el.className) || '';
+  return /\b(?:component|block|article)__(?:header|title)/.test(cls);
+}
+
 function getSectionContainerForHeading(heading) {
+  // First check if this heading lives inside a self-contained component
+  // (e.g. <mcq-view>, <media-view>, <accordion-view>, .component__inner).
+  // Climbing for siblings without this check stops inside .component__header-inner
+  // next to .component__content (missing .mcq__widget and <buttons-view>).
+  let compWalk = heading.parentNode;
+  for (let depth = 0; depth < 15 && compWalk; depth++) {
+    if (compWalk.host) {
+      compWalk = compWalk.host;
+    }
+    const tag = compWalk.tagName ? compWalk.tagName.toUpperCase() : '';
+    if (COMPONENT_VIEW_TAGS.has(tag)) {
+      return [compWalk];
+    }
+    if (
+      compWalk.classList &&
+      (compWalk.classList.contains('component__inner') || compWalk.classList.contains('component'))
+    ) {
+      let outer = compWalk.parentNode;
+      if (outer && outer.host) outer = outer.host;
+      const outerTag = outer && outer.tagName ? outer.tagName.toUpperCase() : '';
+      return [COMPONENT_VIEW_TAGS.has(outerTag) ? outer : compWalk];
+    }
+    compWalk = compWalk.parentNode;
+  }
+
   const headingText = getHeadingText(heading);
   function isHeadingEcho(el) {
     const text = normalizeHeadingText(shadowAwareText(el));
@@ -1568,7 +1611,7 @@ function getSectionContainerForHeading(heading) {
       parent = anchor.parentNode;
       continue;
     }
-    if (parent.children && parent.children.length > 1) {
+    if (!isHeaderOrTitleContainer(parent) && parent.children && parent.children.length > 1) {
       const hasRealContent = Array.from(parent.children).some(
         (c) => c !== anchor && !isHeadingEcho(c)
       );
@@ -1621,12 +1664,70 @@ function getRevealButtonsInSection(sectionElements) {
       b.classList.contains('btn__action') ||
       b.classList.contains('js-btn-action') ||
       b.classList.contains('btn__feedback') ||
+      b.classList.contains('js-btn-feedback') ||
       isExcludedRevealButtonText(text)
     ) {
       return false;
     }
-    return b.hasAttribute('aria-expanded') || b.hasAttribute('aria-controls');
+    return (
+      b.hasAttribute('aria-expanded') ||
+      b.hasAttribute('aria-controls') ||
+      (b.getAttribute && b.getAttribute('role') === 'tab') ||
+      b.hasAttribute('aria-selected') ||
+      b.classList.contains('accordion__item-btn') ||
+      b.classList.contains('tabs__nav-item-btn') ||
+      b.classList.contains('hotgraphic__pin')
+    );
   });
+}
+
+function getResourceTriggersInSection(sectionElements) {
+  const hasInteractiveWidget =
+    findInShadowDOMMulti('mcq-view, .matching__widget, video', sectionElements).length > 0;
+
+  const links = findInShadowDOMMulti('a', sectionElements).filter((a) => {
+    const href = ((a.getAttribute && a.getAttribute('href')) || '').trim();
+    const target = ((a.getAttribute && a.getAttribute('target')) || '').trim();
+    return (
+      a.hasAttribute('download') ||
+      target === '_blank' ||
+      /\.(?:pka|pkt|pdf|zip|docx?|txt)(?:[?#]|$)/i.test(href)
+    );
+  });
+
+  const buttons = findInShadowDOMMulti('button', sectionElements).filter((b) => {
+    const text = (b.textContent || '').trim();
+    const aria = (b.getAttribute && b.getAttribute('aria-label')) || '';
+    if (
+      b.classList.contains('btn__action') ||
+      b.classList.contains('js-btn-action') ||
+      b.classList.contains('btn__feedback') ||
+      b.classList.contains('js-btn-feedback') ||
+      b.classList.contains('submit-button') ||
+      isExcludedRevealButtonText(text) ||
+      /skip|pular|ignorar/i.test(`${text} ${aria}`)
+    ) {
+      return false;
+    }
+    const cls = b.className || '';
+    if (
+      /(?:download|resource|link__btn)/i.test(cls) ||
+      /download|baixar|packet\s*tracer/i.test(aria)
+    ) {
+      return true;
+    }
+    const hasDownloadIcon = findInShadowDOM('material-icon, span', b).some((iconEl) =>
+      /^(?:file_download|download|get_app|open_in_new)$/i.test((iconEl.textContent || '').trim())
+    );
+    if (hasDownloadIcon) return true;
+
+    if (!hasInteractiveWidget && findInShadowDOM('svg, img', b).length > 0 && text.length > 0) {
+      return true;
+    }
+    return false;
+  });
+
+  return [...links, ...buttons];
 }
 
 function classifySection(sectionName, sectionElements) {
@@ -1650,6 +1751,9 @@ function classifySection(sectionName, sectionElements) {
   }
   if (getRevealButtonsInSection(sectionElements).length > 0) {
     return 'clickToReveal';
+  }
+  if (getResourceTriggersInSection(sectionElements).length > 0) {
+    return 'resource';
   }
   return 'reading';
 }
@@ -1700,19 +1804,126 @@ async function smoothScrollIntoView(target, block = 'end') {
 async function handleClickToRevealSection(sectionElements) {
   const revealButtons = getRevealButtonsInSection(sectionElements);
   for (const btn of revealButtons) {
-    await robustClick(btn, () => btn.getAttribute('aria-expanded') === 'true' || btn.classList.contains('is-open'));
+    await robustClick(
+      btn,
+      () =>
+        btn.getAttribute('aria-expanded') === 'true' ||
+        btn.getAttribute('aria-selected') === 'true' ||
+        btn.classList.contains('is-open') ||
+        btn.classList.contains('is-selected') ||
+        btn.classList.contains('is-visited')
+    );
   }
   return true;
 }
 
-function findActionSubmitButtons(containers) {
-  return findInShadowDOMMulti('button', containers).filter(
-    (b) =>
-      b.classList.contains('btn__action') ||
-      b.classList.contains('js-btn-action') ||
-      /^submit$/i.test((b.getAttribute('aria-label') || '').trim()) ||
-      isSubmitButtonText((b.textContent || '').trim())
+async function handleVideoSection(sectionElements, headingEl = null) {
+  const scrollTarget = sectionElements[sectionElements.length - 1] || sectionElements[0];
+  await smoothScrollIntoView(scrollTarget);
+
+  let videos = findInShadowDOMMulti('video', sectionElements);
+  if (videos.length === 0) {
+    const playBtn = findInShadowDOMMulti('button', sectionElements).find((b) => {
+      const label = (b.textContent || (b.getAttribute && b.getAttribute('aria-label')) || '').trim();
+      return (
+        /play|reproduzir/i.test(label) ||
+        b.classList.contains('mejs__overlay-button') ||
+        b.classList.contains('vjs-big-play-button') ||
+        b.classList.contains('media__play-btn')
+      );
+    });
+    if (playBtn) {
+      await robustClick(playBtn);
+      await waitFor(() => findInShadowDOMMulti('video', sectionElements).length > 0, 2000, 100);
+      videos = findInShadowDOMMulti('video', sectionElements);
+    }
+  }
+
+  let seekedAny = false;
+  for (const video of videos) {
+    video.muted = true;
+    try {
+      const playPromise = video.play && video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        await playPromise.catch(() => {});
+      }
+    } catch {
+      // Ignore autoplay restriction errors.
+    }
+
+    await waitFor(() => Number.isFinite(video.duration) && video.duration > 0, 2500, 100);
+    if (Number.isFinite(video.duration) && video.duration > 0) {
+      video.currentTime = Math.max(0, video.duration - 0.25);
+      if (typeof video.dispatchEvent === 'function' && typeof Event === 'function') {
+        video.dispatchEvent(new Event('timeupdate'));
+        video.dispatchEvent(new Event('ended'));
+      }
+      seekedAny = true;
+    }
+  }
+
+  const transcriptBtn = findInShadowDOMMulti('button', sectionElements).find((b) =>
+    /exibir\s+transcri[çc][ãa]o|show\s+transcript/i.test((b.textContent || '').trim())
   );
+  if (!seekedAny && transcriptBtn) {
+    await robustClick(transcriptBtn);
+  } else if (seekedAny && transcriptBtn) {
+    await new Promise((r) => setTimeout(r, 800));
+    const stillIncomplete =
+      (headingEl && headingEl.classList.contains('is-incomplete')) ||
+      findInShadowDOMMulti('.js-heading.is-incomplete', sectionElements).length > 0;
+    if (stillIncomplete) {
+      await robustClick(transcriptBtn);
+    }
+  }
+
+  return seekedAny || !!transcriptBtn || videos.length > 0;
+}
+
+async function handleResourceSection(sectionElements) {
+  const scrollTarget = sectionElements[sectionElements.length - 1] || sectionElements[0];
+  await smoothScrollIntoView(scrollTarget);
+
+  const triggers = getResourceTriggersInSection(sectionElements);
+  if (triggers.length === 0) return false;
+
+  for (const trigger of triggers) {
+    await robustClick(trigger);
+  }
+
+  await new Promise((r) => setTimeout(r, 1000));
+  try {
+    await chrome.runtime.sendMessage({ action: 'refocusOriginTab' });
+  } catch {
+    // Ignore refocus failure outside extension context.
+  }
+
+  return true;
+}
+
+function findActionSubmitButtons(containers) {
+  return findInShadowDOMMulti('button', containers).filter((b) => {
+    if (
+      b.classList.contains('btn__feedback') ||
+      b.classList.contains('js-btn-feedback') ||
+      b.classList.contains('btn__reset') ||
+      b.classList.contains('btn__marking')
+    ) {
+      return false;
+    }
+    const text = (b.textContent || '').trim();
+    if (/feedback|coment[áa]rios|redefinir|reset/i.test(text)) {
+      return false;
+    }
+    const aria = (b.getAttribute && b.getAttribute('aria-label')) || '';
+    return (
+      b.classList.contains('js-btn-action') ||
+      b.classList.contains('submit-button') ||
+      b.classList.contains('btn__action') ||
+      /^(?:submit|enviar|submeter)\b/i.test(aria.trim()) ||
+      isSubmitButtonText(text)
+    );
+  });
 }
 
 // Formative/embedded self-checks (radio/checkbox groups). Per the design
@@ -1749,7 +1960,8 @@ async function handleSelfCheckSection(sectionElements) {
         });
         if (!alreadyChecked && groupItems[0]) {
           const inp = groupItems[0].querySelector('input');
-          await robustClick(groupItems[0], () => !inp || inp.checked);
+          const clickTarget = groupItems[0].querySelector('label.mcq__item-label, label') || groupItems[0];
+          await robustClick(clickTarget, () => !inp || inp.checked);
         }
       } else {
         let clicked = 0;
@@ -1758,12 +1970,14 @@ async function handleSelfCheckSection(sectionElements) {
           if (clicked >= 3) break;
           const inp = item.querySelector('input');
           if (inp && inp.checked) continue;
-          await robustClick(item, () => !inp || inp.checked);
+          const clickTarget = item.querySelector('label.mcq__item-label, label') || item;
+          await robustClick(clickTarget, () => !inp || inp.checked);
           clicked++;
         }
       }
     }
 
+    await waitFor(() => submitButtons.some((b) => !b.disabled), 500, 30);
     for (const btn of submitButtons) {
       if (!btn.disabled) {
         await robustClick(btn, () => btn.disabled);
@@ -1864,27 +2078,17 @@ async function walkTopicSections() {
 
     const kind = classifySection(sectionName, section);
 
-    // Videos are skipped outright rather than played at 4x and waited on —
-    // confirmed live this was the walker's main slowdown/hang: real lecture
-    // videos can run several minutes even at 4x, and the "ended" event some
-    // Netacad video players fire is unreliable, leaving handleVideoSection
-    // sitting on its full timeout with the outer loop (and the page's own
-    // scroll) stalled behind it. No completion tracking is lost that
-    // wouldn't already need a fixed play-through anyway — it's just
-    // surfaced as "needs manual review" immediately instead.
-    if (kind === 'video') {
-      skipped.push(`${sectionName} (video — skipped)`);
-      nextIncomplete.dataset.aiWalkerSkipped = 'true';
-      continue;
-    }
-
     let handled = false;
-    if (kind === 'selfCheck') {
+    if (kind === 'video') {
+      handled = await handleVideoSection(section, nextIncomplete);
+    } else if (kind === 'selfCheck') {
       handled = await handleSelfCheckSection(section);
     } else if (kind === 'matching') {
       handled = await handleMatchingSection(section);
     } else if (kind === 'clickToReveal') {
       handled = await handleClickToRevealSection(section);
+    } else if (kind === 'resource') {
+      handled = await handleResourceSection(section);
     } else if (kind === 'reading') {
       handled = await handleReadingSection(section);
     }
