@@ -1717,6 +1717,11 @@ const COMPONENT_VIEW_TAGS = new Set([
   'MATCHING-VIEW',
   'HOTGRAPHIC-VIEW',
   'NARRATIVE-VIEW',
+  'FLIPCARD-VIEW',
+  'DYNAMIC-GRAPHIC-VIEW',
+  'EXPOSE-VIEW',
+  'OBJECT-MATCHING-VIEW',
+  'CATEGORY-MATCHING-VIEW',
 ]);
 
 function isHeaderOrTitleContainer(el) {
@@ -1889,6 +1894,89 @@ function getResourceTriggersInSection(sectionElements) {
   return [...links, ...buttons];
 }
 
+function getFlipcardTriggersInSection(sectionElements) {
+  const explicitFronts = findInShadowDOMMulti(
+    '.flipcard__item-btn, .flipcard__item-front, .expose__item-btn',
+    sectionElements
+  );
+  if (explicitFronts.length > 0) return explicitFronts;
+
+  const explicitItems = findInShadowDOMMulti(
+    '.flipcard__item, .expose__item, [class*="flipcard__item"]',
+    sectionElements
+  );
+  if (explicitItems.length > 0) return explicitItems;
+
+  const graphicContainers = findInShadowDOMMulti(
+    '.dynamic-graphic, dynamic-graphic-view, .graphic__widget',
+    sectionElements
+  );
+  if (graphicContainers.length > 0) {
+    const clickableCards = findInShadowDOMMulti('button, [role="button"], [tabindex="0"]', graphicContainers).filter(
+      (el) => {
+        if (
+          el.classList.contains('btn__action') ||
+          el.classList.contains('js-btn-action') ||
+          el.classList.contains('btn__feedback') ||
+          el.classList.contains('js-btn-feedback')
+        ) {
+          return false;
+        }
+        const text = (el.textContent || '').trim();
+        if (isExcludedRevealButtonText(text)) return false;
+        return findInShadowDOM('img', el).length > 0;
+      }
+    );
+    if (clickableCards.length > 0) return clickableCards;
+  }
+
+  return [];
+}
+
+function getLineMatchingPairs(sectionElements) {
+  if (findInShadowDOMMulti('mcq-view, matching-dropdown-view', sectionElements).length > 0) {
+    return null;
+  }
+
+  const left = findInShadowDOMMulti(
+    '.objectMatching__category-item, .matching__category, [class*="category-item"], [class*="category__item"]',
+    sectionElements
+  );
+  const right = findInShadowDOMMulti(
+    '.objectMatching__option-item, .matching__option, [class*="option-item"], [class*="option__item"]',
+    sectionElements
+  );
+  if (left.length >= 2 && right.length >= 2) {
+    return { left, right };
+  }
+
+  const matchingRoots = findInShadowDOMMulti(
+    'object-matching-view, category-matching-view, .objectMatching__widget, [class*="objectMatching"], [class*="object-matching"]',
+    sectionElements
+  );
+  if (matchingRoots.length > 0) {
+    const colCandidates = findInShadowDOMMulti('ul, ol, div', matchingRoots).filter((container) => {
+      if (!container.children || container.children.length < 2) return false;
+      const directItems = Array.from(container.children).filter(
+        (c) =>
+          c.tagName === 'BUTTON' ||
+          c.tagName === 'LI' ||
+          (c.getAttribute && (c.getAttribute('role') === 'button' || c.getAttribute('tabindex') === '0'))
+      );
+      return directItems.length >= 2;
+    });
+    if (colCandidates.length >= 2) {
+      const colA = Array.from(colCandidates[0].children);
+      const colB = Array.from(colCandidates[1].children);
+      if (colA.length >= 2 && colB.length >= 2) {
+        return { left: colA, right: colB };
+      }
+    }
+  }
+
+  return null;
+}
+
 function classifySection(sectionName, sectionElements) {
   if (isLabOrPracticeName(sectionName)) {
     return 'unknown'; // Labs/Practices open external tools — out of scope.
@@ -1907,6 +1995,18 @@ function classifySection(sectionName, sectionElements) {
   }
   if (findInShadowDOMMulti('.matching__widget', sectionElements).length > 0) {
     return 'matching';
+  }
+  if (getLineMatchingPairs(sectionElements)) {
+    return 'lineMatching';
+  }
+  if (findInShadowDOMMulti('hotgraphic-view, .hotgraphic__widget, .hotgraphic__pin, .hotgraphic__tile', sectionElements).length > 0) {
+    return 'hotgraphic';
+  }
+  if (findInShadowDOMMulti('narrative-view, .narrative__widget, .narrative__controls-right, .carousel__control-next', sectionElements).length > 0) {
+    return 'narrative';
+  }
+  if (getFlipcardTriggersInSection(sectionElements).length > 0) {
+    return 'flipcard';
   }
   if (getRevealButtonsInSection(sectionElements).length > 0) {
     return 'clickToReveal';
@@ -2085,9 +2185,231 @@ function findActionSubmitButtons(containers) {
   });
 }
 
-// Formative/embedded self-checks (radio/checkbox groups). Per the design
-// spec's explicit decision, any attempted answer is enough — these are
-// ungraded and only need to be attempted to complete the section.
+async function closeActivePopup(doc = document) {
+  if (!doc || !doc.body) return false;
+  const closeBtn = findInShadowDOM(
+    '.hotgraphic-popup__close, .notify__close-btn, .notify__popup button, .hotgraphic-popup button',
+    doc
+  ).find((b) => {
+    if (!isElementVisible(b, doc) || b.disabled) return false;
+    if (b.classList.contains('hotgraphic-popup__close') || b.classList.contains('notify__close-btn')) {
+      return true;
+    }
+    const label = ((b.getAttribute && b.getAttribute('aria-label')) || b.textContent || '').trim();
+    return /^(?:close|fechar|×|x)$/i.test(label) || /close|fechar/i.test(label);
+  });
+  if (!closeBtn) return false;
+  await robustClick(closeBtn);
+  await new Promise((r) => setTimeout(r, 150));
+  return true;
+}
+
+function findVisiblePopupNextButton(doc = document) {
+  if (!doc || !doc.body) return null;
+  return (
+    findInShadowDOM(
+      '.hotgraphic-popup__controls.next, .hotgraphic-popup__controls--next, .notify__popup button, .hotgraphic-popup button',
+      doc
+    ).find((b) => {
+      if (!isElementVisible(b, doc) || b.disabled || b.classList.contains('is-disabled') || b.classList.contains('u-display-none')) {
+        return false;
+      }
+      if (
+        b.classList.contains('next') ||
+        b.classList.contains('hotgraphic-popup__controls--next')
+      ) {
+        return true;
+      }
+      const label = ((b.getAttribute && b.getAttribute('aria-label')) || b.textContent || '').trim();
+      return /next|pr[óo]ximo|avan[çc]ar/i.test(label);
+    }) || null
+  );
+}
+
+async function handleHotgraphicSection(sectionElements) {
+  const scrollTarget = sectionElements[sectionElements.length - 1] || sectionElements[0];
+  await smoothScrollIntoView(scrollTarget);
+
+  const pins = findInShadowDOMMulti('.hotgraphic__pin, .hotgraphic__tile, .hotgraphic-pin, button', sectionElements).filter(
+    (b) => {
+      if (
+        b.classList.contains('btn__action') ||
+        b.classList.contains('js-btn-action') ||
+        b.classList.contains('btn__feedback') ||
+        b.classList.contains('js-btn-feedback') ||
+        b.classList.contains('hotgraphic-popup__close')
+      ) {
+        return false;
+      }
+      const text = (b.textContent || '').trim();
+      return !isExcludedRevealButtonText(text);
+    }
+  );
+  if (pins.length === 0) return false;
+
+  const doc = (pins[0] && pins[0].ownerDocument) || document;
+  await robustClick(pins[0]);
+
+  const popupOpened = await waitFor(
+    () => !!findVisiblePopupNextButton(doc) || findInShadowDOM('.hotgraphic-popup__close, .notify__close-btn', doc).some((el) => isElementVisible(el, doc)),
+    800,
+    50
+  );
+
+  if (popupOpened) {
+    const maxNext = Math.max(pins.length + 2, 12);
+    for (let step = 0; step < maxNext; step++) {
+      const nextBtn = findVisiblePopupNextButton(doc);
+      if (!nextBtn) break;
+      await robustClick(nextBtn);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    await closeActivePopup(doc);
+  }
+
+  for (let i = 1; i < pins.length; i++) {
+    if (pins[i].classList.contains('is-visited')) continue;
+    await robustClick(pins[i]);
+    await new Promise((r) => setTimeout(r, 250));
+    await closeActivePopup(doc);
+  }
+
+  return true;
+}
+
+async function handleNarrativeSection(sectionElements) {
+  const scrollTarget = sectionElements[sectionElements.length - 1] || sectionElements[0];
+  await smoothScrollIntoView(scrollTarget);
+
+  let clickedAny = false;
+  for (let step = 0; step < 20; step++) {
+    const nextBtn = findInShadowDOMMulti(
+      '.narrative__controls-right, .narrative__controls.right, .carousel__control-next, button',
+      sectionElements
+    ).find((b) => {
+      const doc = (b && b.ownerDocument) || document;
+      if (!isElementVisible(b, doc) || b.disabled || b.classList.contains('is-disabled') || b.classList.contains('u-display-none')) {
+        return false;
+      }
+      if (
+        b.classList.contains('narrative__controls-right') ||
+        b.classList.contains('carousel__control-next') ||
+        (b.classList.contains('narrative__controls') && b.classList.contains('right'))
+      ) {
+        return true;
+      }
+      const label = ((b.getAttribute && b.getAttribute('aria-label')) || b.textContent || '').trim();
+      return /next|pr[óo]ximo|avan[çc]ar/i.test(label);
+    });
+    if (!nextBtn) break;
+    await robustClick(nextBtn);
+    clickedAny = true;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+
+  const dots = findInShadowDOMMulti('.narrative__progress, .narrative__indicators button', sectionElements);
+  for (const dot of dots) {
+    if (dot.classList.contains('is-visited') || dot.classList.contains('is-selected')) continue;
+    await robustClick(dot);
+    clickedAny = true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  return clickedAny;
+}
+
+async function handleFlipcardSection(sectionElements) {
+  const scrollTarget = sectionElements[sectionElements.length - 1] || sectionElements[0];
+  await smoothScrollIntoView(scrollTarget);
+
+  const cards = getFlipcardTriggersInSection(sectionElements);
+  if (cards.length === 0) return false;
+
+  const doc = (cards[0] && cards[0].ownerDocument) || document;
+  for (const card of cards) {
+    await robustClick(card);
+    await new Promise((r) => setTimeout(r, 250));
+    await closeActivePopup(doc);
+  }
+  return true;
+}
+
+async function handleLineMatchingSection(sectionElements) {
+  const scrollTarget = sectionElements[sectionElements.length - 1] || sectionElements[0];
+  await smoothScrollIntoView(scrollTarget);
+
+  const pairs = getLineMatchingPairs(sectionElements);
+  if (!pairs) return false;
+
+  const count = Math.min(pairs.left.length, pairs.right.length);
+  for (let i = 0; i < count; i++) {
+    await robustClick(pairs.left[i]);
+    await new Promise((r) => setTimeout(r, 150));
+    await robustClick(pairs.right[i]);
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  const submitButtons = findActionSubmitButtons(sectionElements);
+  await waitFor(() => submitButtons.some((b) => !b.disabled), 500, 30);
+  for (const btn of submitButtons) {
+    if (!btn.disabled) {
+      await robustClick(btn, () => btn.disabled);
+    }
+  }
+  return true;
+}
+
+function findShowAnswerButton(containers) {
+  return (
+    findInShadowDOMMulti('button', containers).find((b) => {
+      if (b.disabled || b.classList.contains('is-disabled')) return false;
+      const text = (b.textContent || '').trim();
+      const aria = (b.getAttribute && b.getAttribute('aria-label')) || '';
+      return (
+        b.classList.contains('btn__marking') ||
+        b.classList.contains('js-btn-marking') ||
+        b.classList.contains('btn__model-answer') ||
+        /mostrar\s+resposta|show\s+(?:correct|model)\s+answer/i.test(`${text} ${aria}`)
+      );
+    }) || null
+  );
+}
+
+function findResetButton(containers) {
+  return (
+    findInShadowDOMMulti('button', containers).find((b) => {
+      if (b.disabled || b.classList.contains('is-disabled')) return false;
+      const text = (b.textContent || '').trim();
+      const aria = (b.getAttribute && b.getAttribute('aria-label')) || '';
+      return (
+        b.classList.contains('btn__reset') ||
+        b.classList.contains('js-btn-reset') ||
+        /redefinir|reset|tentar\s+novamente|try\s+again/i.test(`${text} ${aria}`)
+      );
+    }) || null
+  );
+}
+
+function isScopeMarkedCorrect(containers) {
+  const candidates = findInShadowDOMMulti('.mcq__inner, .component__inner, mcq-view', containers);
+  for (const el of [...containers, ...candidates]) {
+    if (!el || !el.classList) continue;
+    if (el.classList.contains('is-correct') && !el.classList.contains('is-incorrect')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getSelfCheckQuestionText(containers) {
+  const bodyEl = findInShadowDOMMulti('.mcq__body-inner, .component__body-inner', containers)[0];
+  return bodyEl ? (bodyEl.textContent || '').trim() : '';
+}
+
+// Formative/embedded self-checks (radio/checkbox groups) — solved 100% locally
+// with zero AI API tokens. Selects the required number of answers, submits, and
+// if marked wrong uses "Mostrar resposta" + "Redefinir" (or Reset retry for
+// single-choice radios) to mark the correct answer and complete the section.
 async function handleSelfCheckSection(sectionElements) {
   const mcqViews = findInShadowDOMMulti('mcq-view', sectionElements);
   const scopes = mcqViews.length > 0 ? mcqViews.map((m) => [m]) : [sectionElements];
@@ -2098,6 +2420,9 @@ async function handleSelfCheckSection(sectionElements) {
     if (items.length === 0) continue;
     anyHandled = true;
 
+    if (isScopeMarkedCorrect(scope)) continue;
+
+    const questionText = getSelfCheckQuestionText(scope);
     const submitButtons = findActionSubmitButtons(scope);
     const itemsByGroup = new Map();
     for (const item of items) {
@@ -2123,15 +2448,18 @@ async function handleSelfCheckSection(sectionElements) {
           await robustClick(clickTarget, () => !inp || inp.checked);
         }
       } else {
-        let clicked = 0;
+        const targetCount = Math.min(groupItems.length, detectRequiredAnswers(questionText));
+        let checkedCount = groupItems.filter((item) => {
+          const inp = item.querySelector('input');
+          return inp && inp.checked;
+        }).length;
         for (const item of groupItems) {
-          if (submitButtons.some((b) => !b.disabled)) break;
-          if (clicked >= 3) break;
+          if (checkedCount >= targetCount) break;
           const inp = item.querySelector('input');
           if (inp && inp.checked) continue;
           const clickTarget = item.querySelector('label.mcq__item-label, label') || item;
           await robustClick(clickTarget, () => !inp || inp.checked);
-          clicked++;
+          checkedCount++;
         }
       }
     }
@@ -2140,6 +2468,86 @@ async function handleSelfCheckSection(sectionElements) {
     for (const btn of submitButtons) {
       if (!btn.disabled) {
         await robustClick(btn, () => btn.disabled);
+      }
+    }
+
+    await waitFor(
+      () => isScopeMarkedCorrect(scope) || !!findShowAnswerButton(scope) || !!findResetButton(scope),
+      600,
+      50
+    );
+
+    if (isScopeMarkedCorrect(scope)) continue;
+
+    // Path A: Show correct answer -> read marked indices -> Reset -> select correct -> Submit
+    const showAnswerBtn = findShowAnswerButton(scope);
+    if (showAnswerBtn) {
+      await robustClick(showAnswerBtn);
+      await new Promise((r) => setTimeout(r, 250));
+      const revealedItems = findInShadowDOMMulti('.mcq__item', scope);
+      const correctIndices = [];
+      revealedItems.forEach((item, idx) => {
+        const inp = item.querySelector('input');
+        if (
+          item.classList.contains('is-correct') ||
+          item.classList.contains('is-selected') ||
+          (inp && inp.checked)
+        ) {
+          correctIndices.push(idx);
+        }
+      });
+
+      const resetBtn = findResetButton(scope);
+      if (correctIndices.length > 0 && resetBtn) {
+        await robustClick(resetBtn);
+        await new Promise((r) => setTimeout(r, 300));
+        const freshItems = findInShadowDOMMulti('.mcq__item', scope);
+        for (const idx of correctIndices) {
+          const targetItem = freshItems[idx];
+          if (!targetItem) continue;
+          const inp = targetItem.querySelector('input');
+          if (inp && inp.checked) continue;
+          const clickTarget = targetItem.querySelector('label.mcq__item-label, label') || targetItem;
+          await robustClick(clickTarget, () => !inp || inp.checked);
+        }
+        const freshSubmitButtons = findActionSubmitButtons(scope);
+        await waitFor(() => freshSubmitButtons.some((b) => !b.disabled), 500, 30);
+        for (const btn of freshSubmitButtons) {
+          if (!btn.disabled) {
+            await robustClick(btn, () => btn.disabled);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Path B: Single-choice radio retry via Reset (no Show Answer button available)
+    if (itemsByGroup.size === 1) {
+      const onlyGroup = Array.from(itemsByGroup.values())[0];
+      const firstInput = onlyGroup[0] && onlyGroup[0].querySelector('input');
+      const isRadio = !firstInput || firstInput.type !== 'checkbox';
+      if (isRadio) {
+        for (let tryIdx = 1; tryIdx < Math.min(onlyGroup.length, 6); tryIdx++) {
+          if (isScopeMarkedCorrect(scope)) break;
+          const resetBtn = findResetButton(scope);
+          if (!resetBtn) break;
+          await robustClick(resetBtn);
+          await new Promise((r) => setTimeout(r, 250));
+          const freshItems = findInShadowDOMMulti('.mcq__item', scope);
+          const nextItem = freshItems[tryIdx];
+          if (!nextItem) break;
+          const inp = nextItem.querySelector('input');
+          const clickTarget = nextItem.querySelector('label.mcq__item-label, label') || nextItem;
+          await robustClick(clickTarget, () => !inp || inp.checked);
+          const freshSubmitButtons = findActionSubmitButtons(scope);
+          await waitFor(() => freshSubmitButtons.some((b) => !b.disabled), 500, 30);
+          for (const btn of freshSubmitButtons) {
+            if (!btn.disabled) {
+              await robustClick(btn, () => btn.disabled);
+            }
+          }
+          await waitFor(() => isScopeMarkedCorrect(scope) || !!findResetButton(scope), 500, 50);
+        }
       }
     }
   }
@@ -2244,6 +2652,14 @@ async function walkTopicSections() {
       handled = await handleSelfCheckSection(section);
     } else if (kind === 'matching') {
       handled = await handleMatchingSection(section);
+    } else if (kind === 'lineMatching') {
+      handled = await handleLineMatchingSection(section);
+    } else if (kind === 'hotgraphic') {
+      handled = await handleHotgraphicSection(section);
+    } else if (kind === 'narrative') {
+      handled = await handleNarrativeSection(section);
+    } else if (kind === 'flipcard') {
+      handled = await handleFlipcardSection(section);
     } else if (kind === 'clickToReveal') {
       handled = await handleClickToRevealSection(section);
     } else if (kind === 'resource') {

@@ -716,3 +716,278 @@ test('extractImagesFromContainer captures exhibit images and skips tiny/UI icons
   assert.equal(images[0].mimeType, 'image/png');
   assert.equal(images[0].data, 'iVBORw0KGgo=');
 });
+
+test('handleSelfCheckSection selects required checkbox count for "(Escolha duas.)" even if submit enables after 1', async () => {
+  const inputs = [];
+  const submitBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'btn-text btn__action js-btn-action',
+    textContent: 'Enviar',
+    disabled: true,
+  });
+  let submittedCount = 0;
+  submitBtn.click = () => {
+    submittedCount++;
+    submitBtn.disabled = true;
+    mcqInner.classList.add('is-correct');
+  };
+
+  const makeCheckboxItem = (labelText) => {
+    const inp = makeElement({ tagName: 'INPUT', type: 'checkbox', name: 'cb1', checked: false });
+    inputs.push(inp);
+    const lbl = makeElement({ tagName: 'LABEL', className: 'mcq__item-label', textContent: labelText });
+    lbl.click = () => {
+      inp.checked = !inp.checked;
+      // Simulate Adapt enabling Submit after just 1 checkbox is ticked
+      submitBtn.disabled = !inputs.some((i) => i.checked);
+    };
+    return makeElement({ tagName: 'DIV', className: 'mcq__item', children: [inp, lbl] });
+  };
+
+  const mcqInner = makeElement({
+    tagName: 'DIV',
+    className: 'component__inner mcq__inner',
+    children: [
+      makeElement({
+        tagName: 'DIV',
+        className: 'component__body-inner mcq__body-inner',
+        textContent: 'Quais são as duas melhores maneiras de garantir a segurança das WLANs? (Escolha duas.)',
+      }),
+      makeCheckboxItem('Criptografia'),
+      makeCheckboxItem('Autenticação'),
+      makeCheckboxItem('Filtragem de endereços MAC'),
+      submitBtn,
+    ],
+  });
+  const mcqView = makeElement({ tagName: 'MCQ-VIEW', children: [mcqInner] });
+  const topDoc = makeDoc({ bodyChildren: [mcqView] });
+  const ctx = loadContentContext({ topDoc });
+
+  const handled = await ctx.handleSelfCheckSection([mcqView]);
+  assert.equal(handled, true);
+  assert.equal(inputs.filter((i) => i.checked).length, 2);
+  assert.equal(submittedCount, 1);
+});
+
+test('handleSelfCheckSection recovers from wrong guess via Mostrar resposta + Redefinir without AI', async () => {
+  const inputs = [];
+  const items = [];
+  const submitBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'btn-text btn__action js-btn-action',
+    textContent: 'Enviar',
+    disabled: true,
+  });
+  const showAnswerBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'btn-text btn__marking js-btn-marking',
+    textContent: 'Mostrar resposta',
+    disabled: true,
+  });
+  const resetBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'btn-text btn__reset js-btn-reset',
+    textContent: 'Redefinir',
+    disabled: true,
+  });
+
+  const makeRadioItem = (labelText, idx) => {
+    const inp = makeElement({ tagName: 'INPUT', type: 'radio', name: 'r2', checked: false });
+    inputs.push(inp);
+    const lbl = makeElement({ tagName: 'LABEL', className: 'mcq__item-label', textContent: labelText });
+    lbl.click = () => {
+      inputs.forEach((i) => { i.checked = false; });
+      inp.checked = true;
+      submitBtn.disabled = false;
+    };
+    const item = makeElement({ tagName: 'DIV', className: 'mcq__item', children: [inp, lbl] });
+    items.push(item);
+    return item;
+  };
+
+  const mcqInner = makeElement({
+    tagName: 'DIV',
+    className: 'component__inner mcq__inner',
+    children: [
+      makeElement({ tagName: 'DIV', className: 'component__body-inner mcq__body-inner', textContent: 'Qual método NÃO utiliza senha?' }),
+      makeRadioItem('WEP', 0),
+      makeRadioItem('Aberto', 1), // index 1 is correct
+      submitBtn,
+      showAnswerBtn,
+      resetBtn,
+    ],
+  });
+
+  let submitCalls = 0;
+  submitBtn.click = () => {
+    submitCalls++;
+    submitBtn.disabled = true;
+    if (inputs[1].checked) {
+      mcqInner.classList.remove('is-incorrect');
+      mcqInner.classList.add('is-correct');
+      showAnswerBtn.disabled = true;
+      resetBtn.disabled = true;
+    } else {
+      mcqInner.classList.add('is-incorrect');
+      showAnswerBtn.disabled = false;
+      resetBtn.disabled = false;
+    }
+  };
+  showAnswerBtn.click = () => {
+    items[0].classList.remove('is-selected');
+    inputs[0].checked = false;
+    items[1].classList.add('is-correct');
+    inputs[1].checked = true;
+  };
+  resetBtn.click = () => {
+    inputs.forEach((i) => { i.checked = false; });
+    items.forEach((it) => { it.classList.remove('is-correct'); it.classList.remove('is-selected'); });
+    mcqInner.classList.remove('is-incorrect');
+    resetBtn.disabled = true;
+    showAnswerBtn.disabled = true;
+  };
+
+  const mcqView = makeElement({ tagName: 'MCQ-VIEW', children: [mcqInner] });
+  const topDoc = makeDoc({ bodyChildren: [mcqView] });
+  const ctx = loadContentContext({ topDoc });
+
+  const handled = await ctx.handleSelfCheckSection([mcqView]);
+  assert.equal(handled, true);
+  assert.equal(submitCalls, 2);
+  assert.equal(inputs[1].checked, true);
+  assert.equal(mcqInner.classList.contains('is-correct'), true);
+});
+
+test('classifySection and handleHotgraphicSection step through popup Next and Close modal', async () => {
+  let step = 0;
+  let popupOpen = false;
+  let closedCount = 0;
+  const pins = [
+    makeElement({ tagName: 'BUTTON', className: 'hotgraphic__pin', textContent: 'Pin 1' }),
+    makeElement({ tagName: 'BUTTON', className: 'hotgraphic__pin', textContent: 'Pin 2' }),
+    makeElement({ tagName: 'BUTTON', className: 'hotgraphic__pin', textContent: 'Pin 3' }),
+  ];
+  const nextBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'hotgraphic-popup__controls next',
+    attrs: { 'aria-label': 'Próximo' },
+    computedStyle: { display: 'none', visibility: 'hidden', opacity: '0' },
+  });
+  const closeBtn = makeElement({
+    tagName: 'BUTTON',
+    className: 'hotgraphic-popup__close',
+    attrs: { 'aria-label': 'Fechar' },
+    computedStyle: { display: 'none', visibility: 'hidden', opacity: '0' },
+  });
+
+  pins[0].click = () => {
+    popupOpen = true;
+    step = 1;
+    pins[0].classList.add('is-visited');
+    nextBtn._computedStyle = { display: 'block', visibility: 'visible', opacity: '1' };
+    closeBtn._computedStyle = { display: 'block', visibility: 'visible', opacity: '1' };
+  };
+  nextBtn.click = () => {
+    step++;
+    if (pins[step - 1]) pins[step - 1].classList.add('is-visited');
+    if (step >= 3) nextBtn.disabled = true;
+  };
+  closeBtn.click = () => {
+    popupOpen = false;
+    closedCount++;
+    nextBtn._computedStyle = { display: 'none', visibility: 'hidden', opacity: '0' };
+    closeBtn._computedStyle = { display: 'none', visibility: 'hidden', opacity: '0' };
+  };
+
+  const popup = makeElement({ tagName: 'DIV', className: 'hotgraphic-popup', children: [nextBtn, closeBtn] });
+  const hgView = makeElement({ tagName: 'HOTGRAPHIC-VIEW', children: pins });
+  const topDoc = makeDoc({ bodyChildren: [hgView, popup] });
+  const ctx = loadContentContext({ topDoc });
+
+  assert.equal(ctx.classifySection('38.3.1 Malware', [hgView]), 'hotgraphic');
+  const handled = await ctx.handleHotgraphicSection([hgView]);
+  assert.equal(handled, true);
+  assert.equal(step, 3);
+  assert.equal(popupOpen, false);
+  assert.equal(closedCount, 1);
+  assert.equal(pins.every((p) => p.classList.contains('is-visited')), true);
+});
+
+test('classifySection and handleNarrativeSection advance carousel arrows until disabled', async () => {
+  let slide = 1;
+  const nextArrow = makeElement({
+    tagName: 'BUTTON',
+    className: 'narrative__controls-right',
+    attrs: { 'aria-label': 'Próximo' },
+  });
+  nextArrow.click = () => {
+    slide++;
+    if (slide >= 3) nextArrow.disabled = true;
+  };
+  const narrativeView = makeElement({ tagName: 'NARRATIVE-VIEW', children: [nextArrow] });
+  const topDoc = makeDoc({ bodyChildren: [narrativeView] });
+  const ctx = loadContentContext({ topDoc });
+
+  assert.equal(ctx.classifySection('38.4.2 Pontos de acesso não autorizados', [narrativeView]), 'narrative');
+  const handled = await ctx.handleNarrativeSection([narrativeView]);
+  assert.equal(handled, true);
+  assert.equal(slide, 3);
+});
+
+test('classifySection and handleFlipcardSection click all image cards', async () => {
+  const clicked = [];
+  const card1 = makeElement({
+    tagName: 'BUTTON',
+    className: 'flipcard__item-front',
+    children: [makeElement({ tagName: 'IMG', attrs: { src: '/mitm.png' } })],
+  });
+  const card2 = makeElement({
+    tagName: 'BUTTON',
+    className: 'flipcard__item-front',
+    children: [makeElement({ tagName: 'IMG', attrs: { src: '/mitmo.png' } })],
+  });
+  card1.click = () => clicked.push('c1');
+  card2.click = () => clicked.push('c2');
+
+  const flipView = makeElement({ tagName: 'FLIPCARD-VIEW', children: [card1, card2] });
+  const topDoc = makeDoc({ bodyChildren: [flipView] });
+  const ctx = loadContentContext({ topDoc });
+
+  assert.equal(ctx.classifySection('38.3.8 Man-in-the-Middle', [flipView]), 'flipcard');
+  const handled = await ctx.handleFlipcardSection([flipView]);
+  assert.equal(handled, true);
+  assert.deepEqual(clicked, ['c1', 'c2']);
+});
+
+test('classifySection and handleLineMatchingSection pair categories with options and submit', async () => {
+  const clicks = [];
+  const cat1 = makeElement({ tagName: 'BUTTON', className: 'objectMatching__category-item', textContent: 'Trojan' });
+  const cat2 = makeElement({ tagName: 'BUTTON', className: 'objectMatching__category-item', textContent: 'Ransomware' });
+  const opt1 = makeElement({ tagName: 'BUTTON', className: 'objectMatching__option-item', textContent: 'Desc 1' });
+  const opt2 = makeElement({ tagName: 'BUTTON', className: 'objectMatching__option-item', textContent: 'Desc 2' });
+  const submitBtn = makeElement({ tagName: 'BUTTON', className: 'btn__action js-btn-action', textContent: 'Enviar', disabled: true });
+
+  cat1.click = () => clicks.push('cat1');
+  cat2.click = () => clicks.push('cat2');
+  opt1.click = () => clicks.push('opt1');
+  opt2.click = () => {
+    clicks.push('opt2');
+    submitBtn.disabled = false;
+  };
+  submitBtn.click = () => {
+    clicks.push('submit');
+    submitBtn.disabled = true;
+  };
+
+  const view = makeElement({
+    tagName: 'OBJECT-MATCHING-VIEW',
+    children: [cat1, cat2, opt1, opt2, submitBtn],
+  });
+  const topDoc = makeDoc({ bodyChildren: [view] });
+  const ctx = loadContentContext({ topDoc });
+
+  assert.equal(ctx.classifySection('Pergunta 1', [view]), 'lineMatching');
+  const handled = await ctx.handleLineMatchingSection([view]);
+  assert.equal(handled, true);
+  assert.deepEqual(clicks, ['cat1', 'opt1', 'cat2', 'opt2', 'submit']);
+});
