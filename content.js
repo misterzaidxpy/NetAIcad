@@ -202,7 +202,7 @@ function extractMcqQuestionData() {
 
     // Strategy 1: Find all visible mcq-views
     for (let mcq of allMcqViews) {
-      const parent = mcq.closest('.block__container, [class*="block"]');
+      const parent = mcq.closest('.block__container, [class*="block"]') || mcq;
       if (parent) {
         const style = window.getComputedStyle(parent);
         const isVisible = style.display !== 'none' &&
@@ -242,34 +242,28 @@ function extractMcqQuestionData() {
 
     console.log('✅ Selected mcq-view element');
 
-    if (!mcqViewElement.shadowRoot) {
-      console.log('❌ mcq-view has no shadow root');
-      return null;
-    }
-
-    let mcqView = mcqViewElement.shadowRoot.querySelector("div");
+    const mcqRoot = mcqViewElement.shadowRoot || mcqViewElement;
+    let mcqView = mcqRoot.querySelector('.mcq__inner, .component__inner') || mcqRoot.querySelector('div');
     if (!mcqView) {
-      console.log('❌ No div in mcq-view shadow root');
+      console.log('❌ No container div in mcq-view');
       return null;
     }
 
-    console.log('✅ Found mcq-view div');
+    console.log('✅ Found mcq-view container');
 
-    // Now extract question and options (steps 16-17 from iframe.js)
-    // 16. Get question text
-    let headerContainer = mcqView.querySelector("div[class='component__header-container']");
+    // Now extract question and options (supports both Shadow DOM and Light DOM Adapt components)
+    let headerContainer = mcqView.querySelector('.component__header-container');
     if (!headerContainer) {
       console.log('❌ No component__header-container found');
       return null;
     }
 
-    let baseView = headerContainer.querySelector("base-view");
-    if (!baseView || !baseView.shadowRoot) {
-      console.log('❌ No base-view or its shadow root found');
-      return null;
-    }
+    let baseView = headerContainer.querySelector('base-view');
+    const baseRoot = (baseView && baseView.shadowRoot) || baseView || headerContainer;
 
-    let bodyInner = baseView.shadowRoot.querySelector("div[class='component__body-inner mcq__body-inner']");
+    let bodyInner =
+      baseRoot.querySelector('.mcq__body-inner, .component__body-inner') ||
+      baseRoot.querySelector("div[class='component__body-inner mcq__body-inner']");
     if (!bodyInner) {
       console.log('❌ No component__body-inner found');
       return null;
@@ -281,38 +275,31 @@ function extractMcqQuestionData() {
     // Check if there's a code-with-mcq element (contains code snippet)
     let codeText = '';
     const codeWithMcq = mcqView.querySelector('code-with-mcq');
-    if (codeWithMcq && codeWithMcq.shadowRoot) {
-      const codeComponent = codeWithMcq.shadowRoot.querySelector("div[class='component']");
+    if (codeWithMcq) {
+      const codeWithMcqRoot = codeWithMcq.shadowRoot || codeWithMcq;
+      const codeComponent = codeWithMcqRoot.querySelector('.component');
       if (codeComponent) {
         codeText = codeComponent.textContent.trim();
         console.log('📝 Found code snippet:', codeText.substring(0, 150));
-        // Append code to question text
         questionText = questionText + '\n\nCode:\n' + codeText;
-        console.log('📝 Question with code:', questionText);
       }
-    }
-    else {
-      console.log('📝 No code-with-mcq element found, checking for sgpluse-codewindowwithmcq-view');
-      if (mcqView) {
-        const codeComponent = mcqView.querySelector("sgpluse-codewindowwithmcq-view")
-        if (codeComponent && codeComponent.shadowRoot) {
-          const codeShadowRoot = codeComponent.shadowRoot
-          const codePre = codeShadowRoot.querySelector("pre")
-          const codeCode = codePre.querySelector('code')
-          console.log('📝 Found code component:', codeCode);
-          if (codeCode) {
-            let codeWebComponent = codeCode.querySelector('code-window-webcomponent-mcq');
-            if (codeWebComponent && codeWebComponent.shadowRoot) {
-              codeText = codeWebComponent.shadowRoot.querySelector('div[class="code-container"]').textContent.trim();
+    } else {
+      const codeComponent = mcqView.querySelector('sgpluse-codewindowwithmcq-view');
+      if (codeComponent) {
+        const codeRoot = codeComponent.shadowRoot || codeComponent;
+        const codePre = codeRoot.querySelector('pre');
+        const codeCode = codePre ? codePre.querySelector('code') : null;
+        if (codeCode) {
+          const codeWebComponent = codeCode.querySelector('code-window-webcomponent-mcq');
+          const codeContainer = codeWebComponent
+            ? (codeWebComponent.shadowRoot || codeWebComponent).querySelector('.code-container')
+            : codeCode;
+          if (codeContainer) {
+            codeText = codeContainer.textContent.trim();
+            if (codeText) {
+              questionText = questionText + '\n\nCode:\n' + codeText;
             }
-            console.log('📝 Found code snippet:', codeText);
-            // Append code to question text
-            questionText = questionText + '\n\nCode:\n' + codeText;
-            console.log('📝 Question with code:', questionText);
           }
-        }
-        else {
-          console.log('❌ No sgpluse-codewindowwithmcq-view element found');
         }
       }
     }
@@ -337,13 +324,11 @@ function extractMcqQuestionData() {
     });
 
     // Detect if this is a multiple-answer question (checkbox)
-    // Check for checkbox input type
     const firstOption = mcqView.querySelector('.mcq__item');
     let isMultipleAnswer = false;
     let requiredAnswers = 1;
 
     if (firstOption) {
-      // Look for input type (checkbox vs radio)
       const inputElement = firstOption.querySelector('input[type="checkbox"]');
       if (inputElement) {
         isMultipleAnswer = true;
@@ -353,42 +338,10 @@ function extractMcqQuestionData() {
       }
     }
 
-    // Try to detect number of required answers from question text
+    // Detect number of required answers from question text (EN/PT/ES)
     if (isMultipleAnswer) {
-      const questionLower = questionText.toLowerCase();
-
-      // Match patterns like "choose two", "select three", "choose 2", etc.
-      const patterns = [
-        /choose\s+(two|three|four|five|2|3|4|5)/i,
-        /select\s+(two|three|four|five|2|3|4|5)/i,
-        /pick\s+(two|three|four|five|2|3|4|5)/i,
-        /identify\s+(two|three|four|five|2|3|4|5)/i
-      ];
-
-      const numberMap = {
-        'two': 2, '2': 2,
-        'three': 3, '3': 3,
-        'four': 4, '4': 4,
-        'five': 5, '5': 5
-      };
-
-      for (const pattern of patterns) {
-        const match = questionLower.match(pattern);
-        if (match && match[1]) {
-          const num = numberMap[match[1].toLowerCase()];
-          if (num) {
-            requiredAnswers = num;
-            console.log(`✅ Detected ${requiredAnswers} required answers from question text`);
-            break;
-          }
-        }
-      }
-
-      // If still couldn't detect, default to 2 for checkbox questions
-      if (requiredAnswers === 1) {
-        requiredAnswers = 2;
-        console.log('⚠️ Could not detect number of answers, defaulting to 2');
-      }
+      requiredAnswers = detectRequiredAnswers(questionText);
+      console.log(`✅ Detected ${requiredAnswers} required answers for checkbox question`);
     }
 
     console.log('=== Extraction Complete ===\n');
@@ -445,7 +398,7 @@ function extractMatchingQuestionData() {
       try {
         options = findInShadowDOM('.dropdown__item.js-dropdown-list-item', row.ownerDocument)
           .filter((opt) => opt.offsetParent !== null)
-          .map((opt) => (opt.textContent || '').replace(/,\s*\d+\s*of\s*\d+.*$/i, '').trim());
+          .map((opt) => (opt.textContent || '').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim());
       } finally {
         dropdownBtn.click();
       }
@@ -522,7 +475,7 @@ function highlightCorrectAnswer(correctOptionIndices) {
     let visibleMcqViews = [];
 
     for (let mcq of allMcqViews) {
-      const parent = mcq.closest('.block__container, [class*="block"]');
+      const parent = mcq.closest('.block__container, [class*="block"]') || mcq;
       if (parent) {
         const style = window.getComputedStyle(parent);
         const isVisible = style.display !== 'none' &&
@@ -554,14 +507,10 @@ function highlightCorrectAnswer(correctOptionIndices) {
 
     console.log('✅ Selected mcq-view for highlighting');
 
-    if (!mcqViewElement.shadowRoot) {
-      console.log('❌ mcq-view has no shadow root');
-      return;
-    }
-
-    let mcqView = mcqViewElement.shadowRoot.querySelector("div");
+    const mcqRoot = mcqViewElement.shadowRoot || mcqViewElement;
+    let mcqView = mcqRoot.querySelector('.mcq__inner, .component__inner') || mcqRoot.querySelector('div');
     if (!mcqView) {
-      console.log('❌ No div in mcq-view shadow root');
+      console.log('❌ No container div in mcq-view');
       return;
     }
 
@@ -655,8 +604,23 @@ function highlightMatchingAnswer(rowAnswers) {
 // the whole document instead, matching the exact button text so "Skip",
 // "Skip All", and "Skip navigation" are never mistaken for it.
 function findQuizSubmitButton() {
+  const toolbars = findInShadowDOM('assessment-toolbar-view', document);
+  for (const toolbar of toolbars) {
+    const toolbarBtn = findInShadowDOM('button', toolbar).find(
+      (b) =>
+        b.classList.contains('submit-button') ||
+        b.classList.contains('btn__action') ||
+        /^submit$/i.test((b.getAttribute('aria-label') || '').trim()) ||
+        isSubmitButtonText((b.textContent || '').trim())
+    );
+    if (toolbarBtn) return toolbarBtn;
+  }
+
   return findInShadowDOM('button', document).find(
-    (b) => /^submit$/i.test((b.textContent || '').trim())
+    (b) =>
+      b.classList.contains('submit-button') ||
+      /^submit$/i.test((b.getAttribute('aria-label') || '').trim()) ||
+      isSubmitButtonText((b.textContent || '').trim())
   );
 }
 
@@ -719,11 +683,15 @@ async function selectAndSubmitMatchingAnswer(rowAnswers) {
       return options.length > 0;
     }, 1000, 30);
     const target = options.find(
-      (opt) => (opt.textContent || '').replace(/,\s*\d+\s*of\s*\d+.*$/i, '').trim() === answer.option
+      (opt) => (opt.textContent || '').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim() === answer.option
     );
     if (!target) continue;
 
-    await robustClick(target, () => !/not selected/i.test(dropdownBtn.textContent || ''));
+    const beforeText = (dropdownBtn.textContent || '').trim();
+    await robustClick(target, () => {
+      const afterText = (dropdownBtn.textContent || '').trim();
+      return !isNotSelectedDropdownText(afterText) && (afterText !== beforeText || afterText.includes(answer.option));
+    });
   }
   return clickSubmitIfEnabled();
 }
@@ -788,12 +756,30 @@ function createHelperButton(targetDocument = document) {
 
   // GPT button click handler
   gptButton.addEventListener('click', async () => {
-    await handleButtonClick(gptButton, 'gpt', ICON_GPT);
+    if (quizAutoSolveState.running) {
+      stopQuizAutoSolve();
+      return;
+    }
+    const { autoSolveApi = true } = await chrome.storage.sync.get({ autoSolveApi: true });
+    if (autoSolveApi) {
+      await autoSolveQuiz(gptButton, 'gpt', ICON_GPT);
+    } else {
+      await handleButtonClick(gptButton, 'gpt', ICON_GPT);
+    }
   });
 
   // Gemini button click handler
   geminiButton.addEventListener('click', async () => {
-    await handleButtonClick(geminiButton, 'gemini', ICON_GEMINI);
+    if (quizAutoSolveState.running) {
+      stopQuizAutoSolve();
+      return;
+    }
+    const { autoSolveApi = true } = await chrome.storage.sync.get({ autoSolveApi: true });
+    if (autoSolveApi) {
+      await autoSolveQuiz(geminiButton, 'gemini', ICON_GEMINI);
+    } else {
+      await handleButtonClick(geminiButton, 'gemini', ICON_GEMINI);
+    }
   });
 
   // Create Web AI Button (Green) — ChatGPT only. Gemini's web UI proved
@@ -808,7 +794,7 @@ function createHelperButton(targetDocument = document) {
 
   // Web AI solves the whole quiz in one click: extracts, answers, selects,
   // and submits every remaining question in a loop (see
-  // autoSolveQuizViaWebAi) instead of requiring a click per question.
+  // autoSolveQuiz) instead of requiring a click per question.
   // Clicking again while it's running stops it, mirroring the module
   // walker's start/stop toggle.
   webAiButton.addEventListener('click', async () => {
@@ -816,7 +802,7 @@ function createHelperButton(targetDocument = document) {
       stopQuizAutoSolve();
       return;
     }
-    await autoSolveQuizViaWebAi(webAiButton, 'chatgpt-web', ICON_WEBAI);
+    await autoSolveQuiz(webAiButton, 'chatgpt-web', ICON_WEBAI);
   });
 
   // Add buttons to the target document body
@@ -849,17 +835,18 @@ function checkForCourseContent() {
   }
 
   const iframe = getContentIframe();
-  if (!iframe) {
+  const iframeDoc = getAccessibleIframeDoc(iframe);
+  if (!iframeDoc || !iframeDoc.body) {
     return;
   }
 
   // Netacad keeps every topic's DOM mounted (just toggling visibility), so
   // .js-heading elements from other, currently-hidden topics are still
-  // findable even while a graded quiz is on screen. The "N of M Questions"
+  // findable even while a graded quiz is on screen. The question-progress
   // badge only renders during actual quiz-taking, so use it to suppress the
   // walker button then — and remove it if a quiz starts after the walker
   // button was already added.
-  const existingWalkerBtn = iframe.contentDocument.getElementById('netacad-ai-walker-btn');
+  const existingWalkerBtn = iframeDoc.getElementById('netacad-ai-walker-btn');
   if (getQuizProgress()) {
     if (existingWalkerBtn) existingWalkerBtn.remove();
     return;
@@ -868,13 +855,13 @@ function checkForCourseContent() {
     return;
   }
 
-  const headings = findInShadowDOM('.js-heading', iframe.contentDocument);
+  const headings = findInShadowDOM('.js-heading', iframeDoc);
   if (headings.length === 0) {
     return;
   }
 
   console.log(`✅ Course content detected (${headings.length} .js-heading sections), adding walker button`);
-  createModuleWalkerButton(iframe.contentDocument);
+  createModuleWalkerButton(iframeDoc);
 }
 
 function createModuleWalkerButton(targetDocument) {
@@ -951,22 +938,30 @@ function questionSignature(questionData) {
     : questionData.question;
 }
 
-// Solves every remaining question in the current quiz via Web AI, one after
-// another, with no per-question button click required: extract → answer →
-// select real option(s) → submit → wait for the next question to render →
-// repeat. Stops (leaving the last answer highlighted, unsubmitted, for
-// manual review) the moment anything doesn't go as expected — a wrong AI
-// answer submitted automatically can't be undone, so failing safe here
-// matters more than powering through.
-async function autoSolveQuizViaWebAi(button, modelType, originalIcon) {
+function getProviderDisplayName(modelType) {
+  if (modelType === 'gemini') return 'Gemini';
+  if (modelType === 'gpt') return 'GPT';
+  return 'Web AI';
+}
+
+// Solves every remaining question in the current quiz, one after another, with
+// no per-question button click required: extract → answer → select real
+// option(s) → submit → wait for the next question to render → repeat. Stops
+// (leaving the last answer highlighted, unsubmitted, for manual review) the
+// moment anything doesn't go as expected — a wrong AI answer submitted
+// automatically can't be undone, so failing safe here matters more than
+// powering through.
+async function autoSolveQuiz(button, modelType, originalIcon) {
+  const providerLabel = getProviderDisplayName(modelType);
+  const originalTitle = button.title;
   quizAutoSolveState.running = true;
   quizAutoSolveState.stopRequested = false;
   button.innerHTML = ICON_STOP;
-  button.title = 'Stop Web AI Auto-Solve';
+  button.title = `Stop ${providerLabel} Auto-Solve`;
 
   const overlayOpts = {
     overlayId: 'netacad-ai-quizsolve-overlay',
-    initialText: 'Web AI Auto-Solve — starting…',
+    initialText: `${providerLabel} Auto-Solve — starting…`,
     onStop: stopQuizAutoSolve,
   };
   createOverlay(document, overlayOpts);
@@ -992,13 +987,13 @@ async function autoSolveQuizViaWebAi(button, modelType, originalIcon) {
         break;
       }
 
-      // Netacad's own "N of M Questions" badge is a far more reliable
+      // Netacad's own question progress badge is a far more reliable
       // progress/advancement signal than anything inferred from extracted
       // question content — prefer it, and only fall back to comparing
       // question text if the badge isn't present for some reason.
       const progress = getQuizProgress();
       const progressLabel = progress ? `question ${progress.current} of ${progress.total}` : `question ${solvedCount + 1}`;
-      updateOverlay(`Solving ${progressLabel}…`, overlayOpts.overlayId);
+      updateOverlay(`${providerLabel}: solving ${progressLabel}…`, overlayOpts.overlayId);
       const prevSignature = questionSignature(questionData);
 
       const result = await fetchAndApplyAnswer(questionData, modelType);
@@ -1038,13 +1033,13 @@ async function autoSolveQuizViaWebAi(button, modelType, originalIcon) {
       await new Promise((r) => setTimeout(r, 600));
     }
   } catch (error) {
-    console.error('❌ Web AI auto-solve error:', error);
+    console.error(`❌ ${providerLabel} auto-solve error:`, error);
     finish(`Stopped after ${solvedCount} question(s): ${error.message}`, 6000);
   } finally {
     quizAutoSolveState.running = false;
     button.disabled = false;
     button.innerHTML = originalIcon;
-    button.title = 'Solve via Web AI — ChatGPT (no API key)';
+    button.title = originalTitle;
   }
 }
 
@@ -1224,35 +1219,60 @@ if (document.readyState === 'loading') {
 // call sites resolve to the same one consistently.
 // Kept cheap intentionally — doesn't require .js-heading to already be
 // present, since some callers need the iframe before headings render.
-function getContentIframe() {
-  const iframe = document.querySelector('iframe');
-  if (!iframe || !iframe.contentDocument) return null;
-  return iframe;
+function getAccessibleIframeDoc(iframe) {
+  if (!iframe) return null;
+  try {
+    return iframe.contentDocument || null;
+  } catch {
+    return null;
+  }
 }
 
-// Reads Netacad's own "N of M Questions" badge (confirmed live, e.g. "1 of
-// 20 Questions") — a much more reliable "which question / how many total /
-// did we advance" signal than inferring it from extracted question content,
-// and it also doubles as "is a graded quiz currently being taken" (this
-// badge only renders during quiz-taking, not on reading pages or embedded
-// self-checks). shadowAwareText is needed because the badge's digits and
-// "of"/"Questions" text are often split across separate shadow-DOM-nested
-// spans that plain textContent can't see across.
-//
-// This content script instance runs both in the top page (where the quiz
-// content lives inside a nested iframe found via getContentIframe) and, via
-// all_frames, as its own separate instance inside that content iframe
-// itself (where the quiz badge is right there in the local `document`, and
-// getContentIframe finds no further nested iframe to descend into). Handle
-// both: prefer the nested iframe's document when one exists, otherwise fall
-// back to the local document.
+function getContentIframe() {
+  const preferred = document.querySelector('iframe[title="Course content"]');
+  if (getAccessibleIframeDoc(preferred)) return preferred;
+
+  const iframes = Array.from(document.querySelectorAll('iframe'));
+  const authoringIframe = iframes.find((f) => {
+    const src = f.getAttribute ? f.getAttribute('src') || '' : '';
+    return src.includes('/authoring-resources/') && getAccessibleIframeDoc(f);
+  });
+  if (authoringIframe) return authoringIframe;
+
+  const appIframe = iframes.find((f) => {
+    const doc = getAccessibleIframeDoc(f);
+    return doc && (doc.querySelector('app-root') || doc.querySelector('.js-heading'));
+  });
+  if (appIframe) return appIframe;
+
+  return iframes.find((f) => !!getAccessibleIframeDoc(f)) || null;
+}
+
+// Reads Netacad's own question progress badge (e.g. "1 of 20 Questions" or
+// "1 do 13 Perguntas") — prefers the language-independent .question-label inside
+// <assessment-toolbar-view>, falling back to multilingual regex matching.
 function getQuizProgress() {
   const iframe = getContentIframe();
-  const targetDoc = iframe ? iframe.contentDocument : document;
-  const text = shadowAwareText(targetDoc.body);
-  const match = text.match(/(\d+)\s*of\s*(\d+)\s*Questions?/i);
-  if (!match) return null;
-  return { current: parseInt(match[1], 10), total: parseInt(match[2], 10) };
+  const targetDoc = iframe ? getAccessibleIframeDoc(iframe) : document;
+  if (!targetDoc || !targetDoc.body) return null;
+
+  const view = targetDoc.defaultView;
+  const toolbars = findInShadowDOM('assessment-toolbar-view', targetDoc);
+  for (const toolbar of toolbars) {
+    const labels = findInShadowDOM('.question-label', toolbar);
+    for (const label of labels) {
+      if (view && typeof view.getComputedStyle === 'function') {
+        const style = view.getComputedStyle(label);
+        if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+          continue;
+        }
+      }
+      const parsed = parseQuestionLabelText(shadowAwareText(label));
+      if (parsed) return parsed;
+    }
+  }
+
+  return parseQuizProgressText(shadowAwareText(targetDoc.body));
 }
 
 // Outline sidebar buttons use CSS-Modules-hashed classes overall (see Global
@@ -1272,41 +1292,40 @@ function isOutlineTopicButton(button) {
   return /\bsubModuleBtn/.test(button.className || '');
 }
 
-// Locked topics still show their outline "N Prerequisite(s)" chip,
-// concatenated onto the button's textContent with no separating space —
-// walking into one does nothing but waste a navigation attempt, so they're
-// treated like Lab/Practice topics: skipped and surfaced for manual review
-// instead of opened.
-function isOutlineTopicLocked(text) {
-  return /\d+\s*Prerequisites?\s*$/i.test((text || '').trim());
-}
-
-// The iframe's document.title reliably contains the current topic's title
-// as "... | 5.1. Exploiting Network-Based Vulnerabilities" (numbered) or
-// "... | Final Project" (plain-named — and confirmed live, a group like
-// "Final Project" renders both its own group-header button AND a topic
-// button with the identical name right after it, so matching must target
-// the *topic* button specifically or it'll resolve to the group itself).
-// Finds that topic's enclosing group header's index in allButtons: for
-// numbered topics, matches the "Module N" heading directly; for
-// plain-named topics, finds the topic-level button by text match and walks
-// backward to the nearest preceding group header.
 function locateCurrentOutlineGroupIndex(allButtons) {
   const iframe = getContentIframe();
-  if (!iframe || !iframe.contentDocument.title) return -1;
-  const parts = iframe.contentDocument.title.split('|');
-  if (parts.length < 2) return -1;
-  const topicTitle = parts[1].trim();
+  const iframeDoc = getAccessibleIframeDoc(iframe);
+  const iframeTitle = iframeDoc && iframeDoc.title ? iframeDoc.title : '';
+
+  let groupLabel = '';
+  let topicTitle = '';
+  if (iframeTitle.includes('|')) {
+    const parts = iframeTitle.split('|');
+    groupLabel = parts[0].trim();
+    topicTitle = parts[1].trim();
+  } else if (document.title && document.title.includes(' - ')) {
+    const dashParts = document.title.split(' - ');
+    topicTitle = dashParts[dashParts.length - 1].trim();
+  }
+
   if (!topicTitle) return -1;
 
-  const numberedMatch = topicTitle.match(/^(\d+)\./);
-  if (numberedMatch) {
-    // Match "Module N" anywhere in the string, not followed by another digit
-    // (so "Module 1" doesn't match inside "Module 10"), followed by "." or ":".
-    const moduleHeadingRegex = new RegExp(`Module\\s+${numberedMatch[1]}(?!\\d)\\s*[.:]`, 'i');
-    return allButtons.findIndex(
-      (b) => isOutlineGroupHeaderButton(b) && moduleHeadingRegex.test((b.textContent || '').trim())
+  const moduleNum = parseOutlineModuleNumber(topicTitle);
+  if (moduleNum) {
+    const idx = allButtons.findIndex(
+      (b) => isOutlineGroupHeaderButton(b) && matchesModuleHeading((b.textContent || '').trim(), moduleNum)
     );
+    if (idx !== -1) return idx;
+  }
+
+  if (groupLabel) {
+    const groupLower = groupLabel.toLowerCase();
+    const idx = allButtons.findIndex((b) => {
+      if (!isOutlineGroupHeaderButton(b)) return false;
+      const headerText = (b.textContent || '').trim().toLowerCase();
+      return headerText === groupLower || headerText.startsWith(groupLower);
+    });
+    if (idx !== -1) return idx;
   }
 
   const topicButtonIndex = allButtons.findIndex((b) => {
@@ -1337,15 +1356,6 @@ function getCurrentOutlineGroupTopics() {
     throw new Error("Couldn't find the module outline (couldn't determine the current module/section).");
   }
 
-  // The currently-active "Module N" group auto-expands (confirmed live:
-  // aria-expanded="true" plus an "active" class), but single-topic named
-  // groups ("Final Project", "Course Final Exam", a certification exam)
-  // don't get that treatment until a topic inside them has actually been
-  // visited before — until then their topic buttons exist in the DOM (so
-  // extraction below still finds them) but sit at `visibility: hidden`
-  // under the collapsed accordion, silently swallowing any click. Expand
-  // the group's own header first so its topics are real, clickable
-  // elements by the time openTopic() gets to them.
   const groupHeaderButton = allButtons[groupIndex];
   if (groupHeaderButton.getAttribute('aria-expanded') === 'false') {
     groupHeaderButton.click();
@@ -1357,44 +1367,18 @@ function getCurrentOutlineGroupTopics() {
     if (!isOutlineTopicButton(allButtons[i])) continue; // unrelated button in between
 
     const rawText = (allButtons[i].textContent || '').trim();
-    if (!rawText) continue;
+    const parsed = parseOutlineTopicText(rawText);
+    if (!parsed) continue;
 
     const statusImg = allButtons[i].querySelector('img[alt]');
-    const status = statusImg ? statusImg.alt.trim().toLowerCase() : '';
-    const locked = isOutlineTopicLocked(rawText);
+    const status = statusImg ? (statusImg.getAttribute('alt') || statusImg.alt || '').trim().toLowerCase() : '';
 
-    const numberedMatch = rawText.match(/^(\d+\.\d+)\.\s*(.+?)\s*(?:\d+\s*\/\s*\d+)?$/i);
-    if (numberedMatch) {
-      topics.push({
-        button: allButtons[i],
-        number: numberedMatch[1],
-        name: numberedMatch[2].trim(),
-        isCompleted: status === 'completed',
-        isLocked: locked,
-      });
-      continue;
-    }
-
-    // Plain-named topic (no "N.N." prefix) — e.g. "Final Project", "Final
-    // Test", "End of Course Survey", a certification exam. Strip whichever
-    // status suffix got concatenated onto the button's textContent with no
-    // separating space: either the "N Prerequisite(s)" chip on a locked
-    // topic, or an "N / M" sub-item count (confirmed live, e.g. a "PCEP ...
-    // Certification Exam" topic showing "0 / 5"), mirroring the same
-    // optional fraction the numbered-topic regex above already strips. No
-    // numeric id exists for these, so the (cleaned) name doubles as its own
-    // match key for iframeShowsTopic below.
-    const name = rawText
-      .replace(/\d+\s*Prerequisites?\s*$/i, '')
-      .replace(/\d+\s*\/\s*\d+\s*$/, '')
-      .trim();
-    if (!name) continue;
     topics.push({
       button: allButtons[i],
-      number: name,
-      name,
+      number: parsed.number,
+      name: parsed.name,
       isCompleted: status === 'completed',
-      isLocked: locked,
+      isLocked: parsed.isLocked,
     });
   }
   return topics;
@@ -1405,14 +1389,8 @@ function getRemainingTopicsInCurrentModule() {
   if (allTopics.length === 0) {
     throw new Error("Couldn't find the module outline (no topics found in the current module/section).");
   }
-  // Lab/Practice topics are recognizable by their OUTLINE (topic) name and
-  // open external tools the walker doesn't support — never open them.
-  // Locked topics (still showing their "N Prerequisite(s)" chip) can't be
-  // opened yet either. Both are surfaced separately for the caller's
-  // manual-review summary instead of dropped silently (see
-  // getLabPracticeTopicNamesInCurrentModule).
   return allTopics.filter(
-    (t) => !t.isCompleted && !t.isLocked && !/^(lab|practice)\s*-/i.test(t.name)
+    (t) => !t.isCompleted && !t.isLocked && !isLabOrPracticeName(t.name) && !isSurveyOrFinalExamName(t.name)
   );
 }
 
@@ -1428,45 +1406,37 @@ function getLabPracticeTopicNamesInCurrentModule() {
     return [];
   }
   return allTopics
-    .filter((t) => !t.isCompleted && (t.isLocked || /^(lab|practice)\s*-/i.test(t.name)))
+    .filter((t) => !t.isCompleted && !isSurveyOrFinalExamName(t.name) && (t.isLocked || isLabOrPracticeName(t.name)))
     .map((t) => (t.isLocked ? `${t.name} (locked)` : t.name));
 }
 
 function iframeShowsTopic(topicMatchKey) {
   const iframe = getContentIframe();
-  if (!iframe || !iframe.contentDocument.title) return false;
-  const parts = iframe.contentDocument.title.split('|');
+  const iframeDoc = getAccessibleIframeDoc(iframe);
+  if (!iframeDoc || !iframeDoc.title) return false;
+  const parts = iframeDoc.title.split('|');
   const topicTitle = parts.length >= 2 ? parts[1].trim() : '';
   if (!topicTitle) return false;
   if (/^\d+\.\d+$/.test(topicMatchKey)) {
     return topicTitle.startsWith(topicMatchKey) && !/\d/.test(topicTitle.charAt(topicMatchKey.length));
   }
-  // Plain-named topic (e.g. "Final Project") — no numeric id to bounds-check,
-  // compare the whole topic title text instead.
   return topicTitle === topicMatchKey || topicTitle.startsWith(topicMatchKey);
 }
 
 async function openTopic(topic) {
-  // getCurrentOutlineGroupTopics already fires the group-expand click when
-  // needed, but that's a synchronous DOM click against a React-controlled
-  // accordion — give its visibility update a moment to actually land before
-  // trying to click the (until now hidden) topic button itself. Resolves
-  // immediately when the topic was already visible (the common case).
   await waitFor(() => {
     const style = window.getComputedStyle(topic.button);
-    return style.visibility !== 'hidden' && topic.button.getBoundingClientRect().height > 0;
+    return (
+      style.visibility !== 'hidden' &&
+      topic.button.getBoundingClientRect().height > 0 &&
+      !topic.button.disabled
+    );
   }, 2000, 30);
 
   const navigated = await robustClick(topic.button, () => iframeShowsTopic(topic.number));
   if (!navigated) {
     throw new Error(`Couldn't navigate to topic "${topic.name}".`);
   }
-  // robustClick's own internal verify already gives some tolerance, but a
-  // slow SPA navigation can still take longer than that to actually swap
-  // the iframe content — poll for the same condition with a longer budget
-  // instead of assuming it's already settled. No fixed "settle" delay after
-  // this: walkTopicSections does its own dynamic wait for .js-heading to
-  // actually render before doing anything else.
   await waitFor(() => iframeShowsTopic(topic.number), 8000);
 }
 
@@ -1551,34 +1521,40 @@ function normalizeHeadingText(raw) {
   return (raw || '')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/^(Incomplete|Completed)\s*/i, '')
+    .replace(/^(Incomplete|Completed|Incompleto|Conclu[íi]do)\s*/i, '')
     .trim();
 }
 
+function getHeadingText(heading) {
+  if (!heading) return '';
+  const direct = normalizeHeadingText(heading.textContent);
+  if (direct) return direct;
+
+  const headingView =
+    (heading.closest && heading.closest('heading-view')) ||
+    (heading.getRootNode && heading.getRootNode().host);
+  const attrTitle = headingView && headingView.getAttribute ? headingView.getAttribute('headingtitle') : '';
+  const normalizedAttr = normalizeHeadingText(attrTitle);
+  if (normalizedAttr) return normalizedAttr;
+
+  const titleContainer =
+    (headingView && headingView.closest && headingView.closest('.component__title, .block__title, .article__title')) ||
+    (heading.closest && heading.closest('.component__title, .block__title, .article__title'));
+  if (titleContainer) {
+    const inner = titleContainer.querySelector('.component__title-inner, .block__title-inner, .article__title-inner');
+    const innerText = normalizeHeadingText(inner ? inner.textContent : titleContainer.textContent);
+    if (innerText) return innerText;
+  }
+
+  return '';
+}
+
 function getSectionContainerForHeading(heading) {
-  // Netacad uses multiple different markup styles for course content across
-  // courses, confirmed live on two different templates:
-  //   1. Flat: the heading and its content are direct siblings under one
-  //      shared container (heading.parentNode already has many children).
-  //   2. Deeply componentized: the heading lives alone inside a tiny
-  //      per-item ShadowRoot (e.g. a <heading-view> custom element).
-  //      Climbing to that shadow host's parent lands on a decoy: a 2-item
-  //      [<heading-view>, title-echo-div] wrapper that's just the visible
-  //      title chrome (an a11y label + a decorative "<hr>Title<hr>" render),
-  //      NOT real content — confirmed by dumping its innerHTML live. The
-  //      REAL per-item content (e.g. a <base-view>'s block__container
-  //      sibling) is several more single-child levels and one more shadow
-  //      crossing further up.
-  // To tell a real content sibling apart from a title-echo one without
-  // hardcoding Netacad's specific wrapper class names, compare text: an
-  // echo's shadow-aware text is empty or just repeats the heading's own
-  // title; real content's is longer/different. Keep climbing through
-  // shadow boundaries and single/echo-only-child levels until a level has a
-  // sibling with genuinely different content.
-  const headingText = normalizeHeadingText(heading.textContent);
+  const headingText = getHeadingText(heading);
   function isHeadingEcho(el) {
     const text = normalizeHeadingText(shadowAwareText(el));
     if (!text) return true; // not yet rendered, or genuinely empty — skip past
+    if (!headingText) return false;
     return text.includes(headingText) && text.length < headingText.length + 20;
   }
 
@@ -1617,34 +1593,53 @@ function getSectionContainerForHeading(heading) {
 }
 
 function isGradedQuizSection(sectionName, sectionElements) {
+  if (
+    findInShadowDOMMulti(
+      'assessment-toolbar-view, adaptive-start-screen-view, assessment-block-strip-view, #skip-question, #skip-all-question',
+      sectionElements
+    ).length > 0 ||
+    isSurveyOrFinalExamName(sectionName)
+  ) {
+    return true;
+  }
+
   const hasMcq = findInShadowDOMMulti('mcq-view', sectionElements).length > 0;
-  const hasQuizNav = findInShadowDOMMulti('button', sectionElements).some((b) =>
-    /skip question|skip all question/i.test((b.textContent || '').trim())
+  const hasQuizNav = findInShadowDOMMulti('button, input', sectionElements).some((b) =>
+    /skip question|skip all question|pular tudo|ignorar pergunta/i.test(
+      (b.textContent || (b.getAttribute && b.getAttribute('aria-label')) || '').trim()
+    )
   );
-  // Err heavily toward detecting a quiz: requiring the "Skip question" nav
-  // control (which may render outside this section's narrow sibling range,
-  // or not at all in some layouts) is not sufficient on its own — also treat
-  // any section whose heading name looks graded (quiz/exam/checkpoint/
-  // assessment) plus an mcq-view as graded. Never touching a graded quiz is
-  // the single hard non-goal of the module walker.
-  const nameLooksGraded = /\b(quiz|exam|checkpoint|assessment|test)\b/i.test(sectionName || '');
+  const nameLooksGraded = isGradedSectionName(sectionName);
   return hasMcq && (hasQuizNav || nameLooksGraded);
 }
 
+function getRevealButtonsInSection(sectionElements) {
+  return findInShadowDOMMulti('button', sectionElements).filter((b) => {
+    const text = (b.textContent || '').trim();
+    if (
+      text.length === 0 ||
+      b.classList.contains('btn__action') ||
+      b.classList.contains('js-btn-action') ||
+      b.classList.contains('btn__feedback') ||
+      isExcludedRevealButtonText(text)
+    ) {
+      return false;
+    }
+    return b.hasAttribute('aria-expanded') || b.hasAttribute('aria-controls');
+  });
+}
+
 function classifySection(sectionName, sectionElements) {
-  if (/^(lab|practice)\s*-/i.test(sectionName)) {
+  if (isLabOrPracticeName(sectionName)) {
     return 'unknown'; // Labs/Practices open external tools — out of scope.
   }
-  // <check-view> is an interactive code-writing/checking exercise (confirmed
-  // live: a "SECTION QUIZ" heading whose content was actually a Python code
-  // editor with "Check" buttons, not an MCQ) — solving it means writing
-  // real code, well outside what this walker can do. Recognize it
-  // explicitly so it's skipped immediately instead of wasting a full
-  // reading-pause + completion-wait cycle before falling back to "unknown".
   if (findInShadowDOMMulti('check-view', sectionElements).length > 0) {
     return 'unknown';
   }
-  if (findInShadowDOMMulti('video', sectionElements).length > 0) {
+  if (
+    findInShadowDOMMulti('video, media-view, .media__widget', sectionElements).length > 0 ||
+    /^\d+(?:\.\d+)*\s*v[íi]deo\s*[-–:]/i.test((sectionName || '').trim())
+  ) {
     return 'video';
   }
   if (findInShadowDOMMulti('mcq-view', sectionElements).length > 0) {
@@ -1653,16 +1648,7 @@ function classifySection(sectionName, sectionElements) {
   if (findInShadowDOMMulti('.matching__widget', sectionElements).length > 0) {
     return 'matching';
   }
-  const revealButtons = findInShadowDOMMulti('button', sectionElements).filter((b) => {
-    const text = (b.textContent || '').trim();
-    if (text.length === 0 || /^(submit|show feedback)$/i.test(text)) return false;
-    // Require a positive disclosure signal (expand/collapse ARIA state)
-    // instead of treating any non-Submit button as a reveal widget — a PDF
-    // download link, external-resource button, or transcript toggle should
-    // NOT get escalated to a real trusted click.
-    return b.hasAttribute('aria-expanded') || b.hasAttribute('aria-controls');
-  });
-  if (revealButtons.length > 0) {
+  if (getRevealButtonsInSection(sectionElements).length > 0) {
     return 'clickToReveal';
   }
   return 'reading';
@@ -1712,52 +1698,80 @@ async function smoothScrollIntoView(target, block = 'end') {
 }
 
 async function handleClickToRevealSection(sectionElements) {
-  // Keep this filter identical to classifySection's — both must agree on
-  // what counts as a disclosure widget.
-  const revealButtons = findInShadowDOMMulti('button', sectionElements).filter((b) => {
-    const text = (b.textContent || '').trim();
-    if (text.length === 0 || /^(submit|show feedback)$/i.test(text)) return false;
-    return b.hasAttribute('aria-expanded') || b.hasAttribute('aria-controls');
-  });
+  const revealButtons = getRevealButtonsInSection(sectionElements);
   for (const btn of revealButtons) {
-    // No extra fixed delay after this — robustClick's own verify already
-    // confirms the disclosure actually opened (aria-expanded/is-open) before
-    // returning, so there's nothing left to wait for here.
     await robustClick(btn, () => btn.getAttribute('aria-expanded') === 'true' || btn.classList.contains('is-open'));
   }
   return true;
+}
+
+function findActionSubmitButtons(containers) {
+  return findInShadowDOMMulti('button', containers).filter(
+    (b) =>
+      b.classList.contains('btn__action') ||
+      b.classList.contains('js-btn-action') ||
+      /^submit$/i.test((b.getAttribute('aria-label') || '').trim()) ||
+      isSubmitButtonText((b.textContent || '').trim())
+  );
 }
 
 // Formative/embedded self-checks (radio/checkbox groups). Per the design
 // spec's explicit decision, any attempted answer is enough — these are
 // ungraded and only need to be attempted to complete the section.
 async function handleSelfCheckSection(sectionElements) {
-  const items = findInShadowDOMMulti('.mcq__item', sectionElements);
-  if (items.length === 0) return false;
+  const mcqViews = findInShadowDOMMulti('mcq-view', sectionElements);
+  const scopes = mcqViews.length > 0 ? mcqViews.map((m) => [m]) : [sectionElements];
+  let anyHandled = false;
 
-  const handledGroups = new Set();
-  for (const item of items) {
-    const input = item.querySelector('input');
-    const groupKey = input && input.name ? input.name : item.parentElement;
-    if (handledGroups.has(groupKey)) continue;
-    if (input && input.checked) {
-      handledGroups.add(groupKey);
-      continue;
+  for (const scope of scopes) {
+    const items = findInShadowDOMMulti('.mcq__item', scope);
+    if (items.length === 0) continue;
+    anyHandled = true;
+
+    const submitButtons = findActionSubmitButtons(scope);
+    const itemsByGroup = new Map();
+    for (const item of items) {
+      const input = item.querySelector('input');
+      const groupKey = input && input.name ? input.name : item.parentElement;
+      if (!itemsByGroup.has(groupKey)) {
+        itemsByGroup.set(groupKey, []);
+      }
+      itemsByGroup.get(groupKey).push(item);
     }
-    await robustClick(item, () => !input || input.checked);
-    handledGroups.add(groupKey);
+
+    for (const groupItems of itemsByGroup.values()) {
+      const firstInput = groupItems[0] && groupItems[0].querySelector('input');
+      const isCheckbox = firstInput && firstInput.type === 'checkbox';
+      if (!isCheckbox) {
+        const alreadyChecked = groupItems.some((item) => {
+          const inp = item.querySelector('input');
+          return inp && inp.checked;
+        });
+        if (!alreadyChecked && groupItems[0]) {
+          const inp = groupItems[0].querySelector('input');
+          await robustClick(groupItems[0], () => !inp || inp.checked);
+        }
+      } else {
+        let clicked = 0;
+        for (const item of groupItems) {
+          if (submitButtons.some((b) => !b.disabled)) break;
+          if (clicked >= 3) break;
+          const inp = item.querySelector('input');
+          if (inp && inp.checked) continue;
+          await robustClick(item, () => !inp || inp.checked);
+          clicked++;
+        }
+      }
+    }
+
+    for (const btn of submitButtons) {
+      if (!btn.disabled) {
+        await robustClick(btn, () => btn.disabled);
+      }
+    }
   }
 
-  const submitButtons = findInShadowDOMMulti('button', sectionElements).filter((b) =>
-    /^submit/i.test((b.textContent || '').trim())
-  );
-  for (const btn of submitButtons) {
-    if (!btn.disabled) {
-      await robustClick(btn, () => btn.disabled);
-    }
-  }
-
-  return true;
+  return anyHandled;
 }
 
 // Matching-dropdown rows (also used for Likert-scale "Lab Survey" widgets —
@@ -1785,12 +1799,15 @@ async function handleMatchingSection(sectionElements) {
     }, 1000, 30);
     if (options.length === 0) continue;
 
-    await robustClick(options[0], () => !/not selected/i.test(dropdownBtn.textContent || ''));
+    const beforeText = (dropdownBtn.textContent || '').trim();
+    const optText = (options[0].textContent || '').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim();
+    await robustClick(options[0], () => {
+      const afterText = (dropdownBtn.textContent || '').trim();
+      return !isNotSelectedDropdownText(afterText) && (afterText !== beforeText || (optText && afterText.includes(optText)));
+    });
   }
 
-  const submitButtons = findInShadowDOMMulti('button', sectionElements).filter((b) =>
-    /^submit/i.test((b.textContent || '').trim())
-  );
+  const submitButtons = findActionSubmitButtons(sectionElements);
   for (const btn of submitButtons) {
     if (!btn.disabled) {
       await robustClick(btn, () => btn.disabled);
@@ -1838,7 +1855,7 @@ async function walkTopicSections() {
       return { skipped, reachedQuiz: false, stopped: false };
     }
 
-    const sectionName = nextIncomplete.textContent.trim().replace(/^Incomplete\s*/, '');
+    const sectionName = getHeadingText(nextIncomplete) || nextIncomplete.textContent.trim().replace(/^(Incomplete|Incompleto)\s*/i, '');
     const section = getSectionContainerForHeading(nextIncomplete);
 
     if (isGradedQuizSection(sectionName, section)) {

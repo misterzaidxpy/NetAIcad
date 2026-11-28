@@ -6,8 +6,10 @@
 
 - 🤖 **Three ways to solve a quiz**:
   - **OpenAI GPT-4o Mini** — via your own API key
-  - **Google Gemini 2.5 Flash** — via your own API key, free tier available
+  - **Google Gemini (`gemini-3.8-flash` / `gemini-3.5-flash-lite`)** — via your own Google AI Studio API key (Free Tier supported, model selectable in popup)
   - **🌐 Web AI (ChatGPT)** — no API key at all. Drives the real `chatgpt.com` web UI in a tab for you and **auto-solves the entire quiz end-to-end** (every question, submitted automatically, no manual clicking per question)
+- 🔄 **Full-quiz auto-solve for API providers too** — enabled by default for GPT and Gemini (toggleable in the popup); click the button once to solve every remaining question, or click again to stop
+- 🌍 **Multilingual & Light/Shadow DOM Netacad support** — works across English, Portuguese (PT-BR), and Spanish Netacad courses, including both Light DOM and Shadow DOM Adapt/sgpulse components
 - 🧩 **Matching questions supported** — the "match each item to its option" question type is fully supported by every provider above, not just plain multiple-choice
 - ✅ **Multiple-answer support** — works with checkbox questions (choose two, choose three, etc.)
 - 🖱️ **Auto-select and auto-submit** — the extension doesn't just suggest an answer, it selects it and clicks Submit for you
@@ -51,14 +53,14 @@
 - Very affordable pay-as-you-go pricing
 
 **Google Gemini** (⭐ FREE tier available)
-- Sign up at [Google AI Studio](https://makersuite.google.com/app/apikey)
+- Sign up at [Google AI Studio](https://aistudio.google.com/apikey)
 - Get your free API key
-- Generous free tier with excellent performance
+- Select `Gemini 3.8 Flash` (recommended Free Tier) or `Gemini 3.5 Flash-Lite` (fastest Free Tier) in the extension popup
 
 Then, in the extension popup:
 
 1. Click the extension icon in your browser toolbar
-2. Paste your API key(s) and click **Test** to confirm they work
+2. Paste your API key(s), pick your Gemini model and auto-solve preference, and click **Test** to confirm they work
 3. Click **Save Settings**
 
 **You can mix and match** — set up one, both, or neither (and just use Web AI) API key(s).

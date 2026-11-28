@@ -16,14 +16,16 @@ CRITICAL RULES - YOU MUST FOLLOW THESE EXACTLY:
 
 Your response must contain ONLY the requested letter(s) and nothing else.
 End.
-`
+`;
 
 const MATCHING_SYSTEM_PROMPT =
   "You are answering a matching question. Follow the exact output format requested in the user's prompt — one 'Row N: <option text>' line per row, nothing else.";
 
+const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+
 const temperature = 0;
 const top_p = 1.0;
-const max_tokens = 2000; // Increased for Gemini compatibility
+const max_tokens = 2048;
 const presence_penalty = 0;
 const frequency_penalty = 0;
 
@@ -56,13 +58,18 @@ function waitForTabLoad(tabId, timeoutMs = 20000) {
     chrome.tabs.onUpdated.addListener(listener);
 
     // Cover the case where the tab is already 'complete' by the time we get here.
-    chrome.tabs.get(tabId).then((tab) => {
-      if (tab && tab.status === 'complete') {
-        clearTimeout(timeout);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve();
+    (async () => {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab && tab.status === 'complete') {
+          clearTimeout(timeout);
+          chrome.tabs.onUpdated.removeListener(listener);
+          resolve();
+        }
+      } catch {
+        // Ignore tab lookup failure; onUpdated or timeout will resolve/reject.
       }
-    }).catch(() => {});
+    })();
   });
 }
 
@@ -261,7 +268,11 @@ async function askWebAi(modelType, prompt, windowId, originTabId) {
   // step that previously required the user to manually switch tabs, then
   // switch back to the quiz tab afterward so their view doesn't stay stuck
   // on the Web AI tab.
-  await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+  try {
+    await chrome.tabs.update(tabId, { active: true });
+  } catch {
+    // Ignore focus update errors.
+  }
 
   let results;
   try {
@@ -275,7 +286,11 @@ async function askWebAi(modelType, prompt, windowId, originTabId) {
     throw new Error(`Lost connection to the ${config.siteName} tab (it may have been closed or navigated away). Please try again.`);
   } finally {
     if (originTabId) {
-      await chrome.tabs.update(originTabId, { active: true }).catch(() => {});
+      try {
+        await chrome.tabs.update(originTabId, { active: true });
+      } catch {
+        // Ignore if origin tab was closed.
+      }
     }
   }
 
@@ -315,50 +330,57 @@ async function handleRobustClickCdp(tabId, x, y) {
     });
     return { success: true };
   } finally {
-    await chrome.debugger.detach(debuggee).catch(() => {});
+    try {
+      await chrome.debugger.detach(debuggee);
+    } catch {
+      // Ignore detach error if already detached.
+    }
   }
 }
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.action === 'getAnswer') {
-    // Web AI needs to know which browser window/tab the quiz lives in so the
-    // ChatGPT/Gemini tab opens alongside it (instead of in its own window)
-    // and focus can be handed back to the quiz tab once the answer is in.
-    const windowId = sender.tab && sender.tab.windowId;
-    const originTabId = sender.tab && sender.tab.id;
-    if (request.isMatching) {
-      handleGetMatchingAnswer(request.rows, request.modelType, windowId, originTabId)
-        .then(result => sendResponse(result))
-        .catch(error => sendResponse({ success: false, error: error.message }));
-      return true;
+  (async () => {
+    try {
+      if (request.action === 'getAnswer') {
+        // Web AI needs to know which browser window/tab the quiz lives in so the
+        // ChatGPT/Gemini tab opens alongside it (instead of in its own window)
+        // and focus can be handed back to the quiz tab once the answer is in.
+        const windowId = sender.tab && sender.tab.windowId;
+        const originTabId = sender.tab && sender.tab.id;
+        if (request.isMatching) {
+          const result = await handleGetMatchingAnswer(request.rows, request.modelType, windowId, originTabId);
+          sendResponse(result);
+          return;
+        }
+        const result = await handleGetAnswer(
+          request.question,
+          request.options,
+          request.modelType,
+          request.isMultipleAnswer,
+          request.requiredAnswers,
+          windowId,
+          originTabId
+        );
+        sendResponse(result);
+        return;
+      }
+      if (request.action === 'robustClickCdp') {
+        const result = await handleRobustClickCdp(sender.tab.id, request.x, request.y);
+        sendResponse(result);
+      }
+    } catch (error) {
+      sendResponse({ success: false, error: error.message });
     }
-    handleGetAnswer(
-      request.question,
-      request.options,
-      request.modelType,
-      request.isMultipleAnswer,
-      request.requiredAnswers,
-      windowId,
-      originTabId
-    )
-      .then(result => sendResponse(result))
-      .catch(error => sendResponse({ success: false, error: error.message }));
-    return true; // Keep message channel open for async response
-  }
-  if (request.action === 'robustClickCdp') {
-    handleRobustClickCdp(sender.tab.id, request.x, request.y)
-      .then(result => sendResponse(result))
-      .catch(error => sendResponse({ success: false, error: error.message }));
-    return true;
-  }
+  })();
+  return true; // Keep message channel open for async response
 });
 
 async function handleGetAnswer(question, options, modelType, isMultipleAnswer = false, requiredAnswers = 1, windowId, originTabId) {
   try {
-    // Get settings from storage
     const settings = await chrome.storage.sync.get([
       'geminiApiKey',
-      'openAiApiKey'
+      'openAiApiKey',
+      'geminiModel',
     ]);
 
     let answerIndex;
@@ -374,7 +396,8 @@ async function handleGetAnswer(question, options, modelType, isMultipleAnswer = 
       if (!apiKey) {
         throw new Error('Gemini API key not configured. Please set it in the extension popup.');
       }
-      answerIndex = await getAnswerFromGemini(question, options, apiKey, isMultipleAnswer, requiredAnswers);
+      const geminiModel = settings.geminiModel || DEFAULT_GEMINI_MODEL;
+      answerIndex = await getAnswerFromGemini(question, options, apiKey, isMultipleAnswer, requiredAnswers, geminiModel);
     } else if (modelType === 'chatgpt-web' || modelType === 'gemini-web') {
       const prompt = wrapWebAiPrompt(buildPrompt(question, options, isMultipleAnswer, requiredAnswers));
       const rawText = await askWebAi(modelType, prompt, windowId, originTabId);
@@ -392,7 +415,7 @@ async function handleGetAnswer(question, options, modelType, isMultipleAnswer = 
 
 async function handleGetMatchingAnswer(rows, modelType, windowId, originTabId) {
   try {
-    const settings = await chrome.storage.sync.get(['geminiApiKey', 'openAiApiKey']);
+    const settings = await chrome.storage.sync.get(['geminiApiKey', 'openAiApiKey', 'geminiModel']);
     let rowAnswers;
 
     if (modelType === 'gpt') {
@@ -406,7 +429,8 @@ async function handleGetMatchingAnswer(rows, modelType, windowId, originTabId) {
       if (!apiKey) {
         throw new Error('Gemini API key not configured. Please set it in the extension popup.');
       }
-      rowAnswers = await getMatchingAnswerFromGemini(rows, apiKey);
+      const geminiModel = settings.geminiModel || DEFAULT_GEMINI_MODEL;
+      rowAnswers = await getMatchingAnswerFromGemini(rows, apiKey, geminiModel);
     } else if (modelType === 'chatgpt-web' || modelType === 'gemini-web') {
       const rawText = await askWebAi(modelType, wrapWebAiPrompt(buildMatchingPrompt(rows)), windowId, originTabId);
       rowAnswers = parseMatchingAnswer(rawText, rows);
@@ -421,12 +445,13 @@ async function handleGetMatchingAnswer(rows, modelType, windowId, originTabId) {
   }
 }
 
-async function getAnswerFromGemini(question, options, apiKey, isMultipleAnswer = false, requiredAnswers = 1) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-
-  const prompt = buildPrompt(question, options, isMultipleAnswer, requiredAnswers);
+async function callGeminiApi(prompt, systemInstruction, apiKey, model = DEFAULT_GEMINI_MODEL) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   const requestBody = {
+    systemInstruction: {
+      parts: [{ text: systemInstruction }]
+    },
     contents: [{
       parts: [{
         text: prompt
@@ -438,94 +463,68 @@ async function getAnswerFromGemini(question, options, apiKey, isMultipleAnswer =
       maxOutputTokens: max_tokens
     },
     safetySettings: [
-      {
-        category: "HARM_CATEGORY_HARASSMENT",
-        threshold: "BLOCK_NONE"
-      },
-      {
-        category: "HARM_CATEGORY_HATE_SPEECH",
-        threshold: "BLOCK_NONE"
-      },
-      {
-        category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-        threshold: "BLOCK_NONE"
-      },
-      {
-        category: "HARM_CATEGORY_DANGEROUS_CONTENT",
-        threshold: "BLOCK_NONE"
-      }
+      { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
     ]
   };
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(requestBody)
-  });
+  let data;
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify(requestBody)
+    });
 
-  const data = await response.json();
-  console.log('Gemini raw response:', data);
-  console.log('Response status:', response.status, response.statusText);
+    if ((response.status === 429 || response.status === 503) && attempt < 3) {
+      const retryAfter = response.headers.get('Retry-After');
+      const retrySec = retryAfter !== null ? Number(retryAfter) : NaN;
+      const delayMs = !Number.isNaN(retrySec) && retrySec > 0
+        ? Math.max(500, retrySec * 1000)
+        : 2000 * (attempt + 1);
+      await new Promise((r) => setTimeout(r, delayMs));
+      continue;
+    }
 
-  if (!response.ok) {
-    console.error('Gemini API error response:', data);
-    throw new Error(`Gemini API error: ${data.error?.message || response.statusText}`);
+    data = await response.json();
+
+    if (!response.ok) {
+      console.error('Gemini API error response:', data);
+      throw new Error(`Gemini API error (${model}): ${data.error?.message || response.statusText}`);
+    }
+    break;
   }
 
-  console.log('Gemini API response (formatted):', JSON.stringify(data, null, 2));
-
-  // Check if response has the expected structure
   if (!data || typeof data !== 'object' || !data.candidates || data.candidates.length === 0) {
     console.error('Unexpected Gemini response structure:', data);
-    console.error('data.candidates:', data.candidates);
     throw new Error('Gemini returned no candidates or an invalid response structure. Full response: ' + JSON.stringify(data));
   }
 
-  // Log the candidate structure for debugging
-  console.log('First candidate structure:', JSON.stringify(data.candidates[0], null, 2));
-
-  // Check if content was blocked by safety filters (but MAX_TOKENS is OK if we have content)
   const candidate = data.candidates[0];
   const blockingReasons = ['SAFETY', 'RECITATION', 'OTHER'];
 
   if (candidate.finishReason && blockingReasons.includes(candidate.finishReason)) {
     console.error('Gemini blocked or filtered the response. Finish reason:', candidate.finishReason);
-    console.error('Safety ratings:', candidate.safetyRatings);
     throw new Error(`Gemini blocked the response. Reason: ${candidate.finishReason}. This might be due to content filters.`);
   }
 
-  // Log finish reason for debugging
-  if (candidate.finishReason) {
-    console.log('Gemini finish reason:', candidate.finishReason);
-  }
-
-  const answerText = data.candidates[0]?.content?.parts?.[0]?.text?.trim().toUpperCase();
-
+  const answerText = extractGeminiResponseText(data);
   if (!answerText) {
-    console.error('Could not extract answer text from candidate:', data.candidates[0]);
-    console.error('Content:', data.candidates[0]?.content);
-    console.error('Parts:', data.candidates[0]?.content?.parts);
-
-    // More detailed error message
-    let errorDetails = 'No answer received from Gemini. ';
-    if (!data.candidates[0]?.content) {
-      errorDetails += 'Response has no content. ';
-    } else if (!data.candidates[0]?.content?.parts) {
-      errorDetails += 'Content has no parts. ';
-    } else if (!data.candidates[0]?.content?.parts?.[0]) {
-      errorDetails += 'Parts array is empty. ';
-    } else if (!data.candidates[0]?.content?.parts?.[0]?.text) {
-      errorDetails += 'First part has no text. ';
-    }
-    errorDetails += 'Full response: ' + JSON.stringify(data.candidates[0]);
-
-    throw new Error(errorDetails);
+    throw new Error('No answer received from Gemini. Full response: ' + JSON.stringify(candidate));
   }
 
-  console.log('Gemini answer text:', answerText);
+  return answerText;
+}
 
+async function getAnswerFromGemini(question, options, apiKey, isMultipleAnswer = false, requiredAnswers = 1, model = DEFAULT_GEMINI_MODEL) {
+  const prompt = buildPrompt(question, options, isMultipleAnswer, requiredAnswers);
+  const answerText = await callGeminiApi(prompt, SYSTEM_PROMPT, apiKey, model);
+  console.log('Gemini answer text:', answerText);
   return parseAnswerLetters(answerText, options, isMultipleAnswer, requiredAnswers);
 }
 
@@ -564,9 +563,6 @@ async function getAnswerFromOpenAI(question, options, apiKey, isMultipleAnswer =
 
   const data = await response.json();
 
-  console.log('OpenAI full response:', JSON.stringify(data, null, 2));
-  console.log('Response status:', response.status, response.statusText);
-
   if (!response.ok) {
     console.error('OpenAI API error response:', data);
     throw new Error(`OpenAI API error: ${data.error?.message || response.statusText}`);
@@ -576,11 +572,6 @@ async function getAnswerFromOpenAI(question, options, apiKey, isMultipleAnswer =
   const answerText = rawContent?.trim().toUpperCase();
 
   if (!answerText) {
-    console.error('Empty or undefined answer text from OpenAI');
-    console.error('Raw content:', rawContent);
-    console.error('Finish reason:', data.choices?.[0]?.finish_reason);
-    console.error('Full response data:', JSON.stringify(data, null, 2));
-
     let errorDetails = 'No answer received from OpenAI. ';
     if (!data.choices) {
       errorDetails += 'Response has no choices array. ';
@@ -645,34 +636,8 @@ async function getMatchingAnswerFromOpenAI(rows, apiKey) {
   return parseMatchingAnswer(answerText, rows);
 }
 
-async function getMatchingAnswerFromGemini(rows, apiKey) {
+async function getMatchingAnswerFromGemini(rows, apiKey, model = DEFAULT_GEMINI_MODEL) {
   const prompt = buildMatchingPrompt(rows);
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
-  const requestBody = {
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: {
-      temperature: temperature,
-      topP: top_p,
-      maxOutputTokens: max_tokens
-    }
-  };
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(requestBody)
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(`Gemini API error: ${data.error?.message || response.statusText}`);
-  }
-
-  const answerText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-  if (!answerText) {
-    throw new Error('No answer received from Gemini for the matching question. Full response: ' + JSON.stringify(data));
-  }
-
+  const answerText = await callGeminiApi(prompt, MATCHING_SYSTEM_PROMPT, apiKey, model);
   return parseMatchingAnswer(answerText, rows);
 }
-

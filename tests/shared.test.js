@@ -1,6 +1,25 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildPrompt, parseAnswerLetters, buildMatchingPrompt, parseMatchingAnswer } = require('../shared.js');
+const {
+  buildPrompt,
+  parseAnswerLetters,
+  buildMatchingPrompt,
+  parseMatchingAnswer,
+  detectRequiredAnswers,
+  parseQuestionLabelText,
+  parseQuizProgressText,
+  parseOutlineModuleNumber,
+  matchesModuleHeading,
+  isOutlineTopicLockedText,
+  parseOutlineTopicText,
+  isLabOrPracticeName,
+  isGradedSectionName,
+  isSurveyOrFinalExamName,
+  isSubmitButtonText,
+  isExcludedRevealButtonText,
+  isNotSelectedDropdownText,
+  extractGeminiResponseText,
+} = require('../shared.js');
 
 test('buildPrompt formats a single-answer question with lettered options', () => {
   const prompt = buildPrompt('What is 2+2?', ['3', '4', '5'], false, 1);
@@ -79,4 +98,104 @@ test('parseMatchingAnswer throws when a row is missing from the response', () =>
 test('parseMatchingAnswer throws when the answered text matches none of that row\'s options', () => {
   const rows = [{ options: ['Alpha', 'Beta'] }];
   assert.throws(() => parseMatchingAnswer('Row 1: Gamma', rows), /doesn't match any/);
+});
+
+test('detectRequiredAnswers handles English, Portuguese, and Spanish prompts', () => {
+  assert.equal(detectRequiredAnswers('Choose two.'), 2);
+  assert.equal(detectRequiredAnswers('Select 4 answers.'), 4);
+  assert.equal(detectRequiredAnswers('Quais as três perguntas? (Escolha três.)'), 3);
+  assert.equal(detectRequiredAnswers('Marque duas opções corretas.'), 2);
+  assert.equal(detectRequiredAnswers('Seleccione cinco opciones.'), 5);
+  assert.equal(detectRequiredAnswers('Which options apply?'), 2);
+});
+
+test('parseQuestionLabelText parses quiz labels regardless of language', () => {
+  assert.deepEqual(parseQuestionLabelText('1 do 13 Perguntas'), { current: 1, total: 13 });
+  assert.deepEqual(parseQuestionLabelText('1 of 20 Questions'), { current: 1, total: 20 });
+  assert.deepEqual(parseQuestionLabelText('3 / 10'), { current: 3, total: 10 });
+  assert.equal(parseQuestionLabelText('15 do 13'), null);
+  assert.equal(parseQuestionLabelText('No numbers here'), null);
+});
+
+test('parseQuizProgressText parses EN/PT/ES quiz counters and ignores non-quiz text', () => {
+  assert.deepEqual(parseQuizProgressText('... 1 do 13 Perguntas ...'), { current: 1, total: 13 });
+  assert.deepEqual(parseQuizProgressText('2 de 10 Questões'), { current: 2, total: 10 });
+  assert.deepEqual(parseQuizProgressText('4 of 20 Questions'), { current: 4, total: 20 });
+  assert.deepEqual(parseQuizProgressText('1 / 5 Preguntas'), { current: 1, total: 5 });
+  assert.equal(parseQuizProgressText('36.1. O Processo de Solução de Problemas 0 / 6'), null);
+});
+
+test('parseOutlineModuleNumber and matchesModuleHeading handle EN and PT-BR modules', () => {
+  assert.equal(parseOutlineModuleNumber('36.1. O Processo de Solução de Problemas'), '36');
+  assert.equal(parseOutlineModuleNumber('Final Project'), null);
+
+  assert.equal(matchesModuleHeading('Módulo 36: Solucionar problemas comuns de rede 14%', '36'), true);
+  assert.equal(matchesModuleHeading('Module 1. Networking Today', '1'), true);
+  assert.equal(matchesModuleHeading('Module 10: Basic Router Configuration', '1'), false);
+});
+
+test('parseOutlineTopicText strips PT-BR and EN chips cleanly', () => {
+  assert.equal(isOutlineTopicLockedText('Exame Final 1 Pré-requisito'), true);
+  assert.equal(isOutlineTopicLockedText('36.1. O Processo 0 / 6'), false);
+
+  assert.deepEqual(parseOutlineTopicText('37.7. Resumo do suporte de rede 100 Pts 0 / 3'), {
+    number: '37.7',
+    name: 'Resumo do suporte de rede',
+    isLocked: false,
+  });
+  assert.deepEqual(parseOutlineTopicText('36.1. O Processo de Solução de Problemas 0 / 6'), {
+    number: '36.1',
+    name: 'O Processo de Solução de Problemas',
+    isLocked: false,
+  });
+  assert.deepEqual(parseOutlineTopicText('Pesquisa de Fim do Curso 0 / 1'), {
+    number: 'Pesquisa de Fim do Curso',
+    name: 'Pesquisa de Fim do Curso',
+    isLocked: false,
+  });
+  assert.deepEqual(parseOutlineTopicText('5.2. Lab - Test 1 Prerequisite'), {
+    number: '5.2',
+    name: 'Lab - Test',
+    isLocked: true,
+  });
+});
+
+test('section and button helpers classify EN and PT-BR Netacad labels', () => {
+  assert.equal(isLabOrPracticeName('Lab - Configure Switch'), true);
+  assert.equal(isLabOrPracticeName('Prática - Ping'), true);
+  assert.equal(isLabOrPracticeName('36.1. Overview'), false);
+
+  assert.equal(isGradedSectionName('36.6.3 Questionário sobre Solucionar Problemas'), true);
+  assert.equal(isGradedSectionName('Module 5 Quiz'), true);
+  assert.equal(isGradedSectionName('36.1.6 Verifique a sua compreensão'), false);
+  assert.equal(isGradedSectionName('Check Your Understanding'), false);
+
+  assert.equal(isSurveyOrFinalExamName('Pesquisa de Fim do Curso'), true);
+  assert.equal(isSurveyOrFinalExamName('Fundamentos de Redes: Exame Final do Curso'), true);
+  assert.equal(isSurveyOrFinalExamName('36.1. O Processo'), false);
+
+  assert.equal(isSubmitButtonText('Enviar'), true);
+  assert.equal(isSubmitButtonText('Submit'), true);
+  assert.equal(isExcludedRevealButtonText('Mostrar feedback'), true);
+  assert.equal(isExcludedRevealButtonText('Exibir transcrição'), true);
+  assert.equal(isExcludedRevealButtonText('Tipos de Rede'), false);
+  assert.equal(isNotSelectedDropdownText('Não selecionado'), true);
+  assert.equal(isNotSelectedDropdownText('Not selected'), true);
+});
+
+test('extractGeminiResponseText ignores thinking parts and extracts final answer text', () => {
+  const responseWithThought = {
+    candidates: [
+      {
+        content: {
+          parts: [
+            { thought: true, text: 'Let me analyze options A, B, C...' },
+            { text: 'B' },
+          ],
+        },
+      },
+    ],
+  };
+  assert.equal(extractGeminiResponseText(responseWithThought), 'B');
+  assert.equal(extractGeminiResponseText({ candidates: [] }), '');
 });
