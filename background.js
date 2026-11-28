@@ -350,7 +350,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const windowId = sender.tab && sender.tab.windowId;
         const originTabId = sender.tab && sender.tab.id;
         if (request.isMatching) {
-          const result = await handleGetMatchingAnswer(request.rows, request.modelType, windowId, originTabId);
+          const result = await handleGetMatchingAnswer(request.rows, request.modelType, windowId, originTabId, request.images || []);
           sendResponse(result);
           return;
         }
@@ -361,7 +361,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           request.isMultipleAnswer,
           request.requiredAnswers,
           windowId,
-          originTabId
+          originTabId,
+          request.images || []
         );
         sendResponse(result);
         return;
@@ -388,7 +389,50 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   return true; // Keep message channel open for async response
 });
 
-async function handleGetAnswer(question, options, modelType, isMultipleAnswer = false, requiredAnswers = 1, windowId, originTabId) {
+async function resolveImages(rawImages = []) {
+  if (!Array.isArray(rawImages) || rawImages.length === 0) return [];
+  const resolved = [];
+
+  for (const item of rawImages.slice(0, 3)) {
+    if (!item) continue;
+    if (typeof item.mimeType === 'string' && item.mimeType && typeof item.data === 'string' && item.data) {
+      resolved.push({ mimeType: item.mimeType, data: item.data });
+      continue;
+    }
+    if (typeof item.url === 'string' && item.url) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await fetch(item.url, { signal: controller.signal });
+        if (!response.ok) continue;
+        const rawType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (rawType && !rawType.startsWith('image/') && rawType !== 'application/octet-stream') {
+          continue;
+        }
+        const buffer = await response.arrayBuffer();
+        if (!buffer || buffer.byteLength === 0 || buffer.byteLength > 4 * 1024 * 1024) {
+          continue;
+        }
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        const chunkSize = 8192;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+        }
+        const mimeType = rawType && rawType.startsWith('image/') ? rawType : 'image/png';
+        resolved.push({ mimeType, data: btoa(binary) });
+      } catch {
+        // Ignore unreachable image; proceed with text prompt.
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+  }
+
+  return resolved;
+}
+
+async function handleGetAnswer(question, options, modelType, isMultipleAnswer = false, requiredAnswers = 1, windowId, originTabId, images = []) {
   try {
     const settings = await chrome.storage.sync.get([
       'geminiApiKey',
@@ -403,14 +447,14 @@ async function handleGetAnswer(question, options, modelType, isMultipleAnswer = 
       if (!apiKey) {
         throw new Error('OpenAI API key not configured. Please set it in the extension popup.');
       }
-      answerIndex = await getAnswerFromOpenAI(question, options, apiKey, isMultipleAnswer, requiredAnswers);
+      answerIndex = await getAnswerFromOpenAI(question, options, apiKey, isMultipleAnswer, requiredAnswers, images);
     } else if (modelType === 'gemini') {
       const apiKey = settings.geminiApiKey;
       if (!apiKey) {
         throw new Error('Gemini API key not configured. Please set it in the extension popup.');
       }
       const geminiModel = settings.geminiModel || DEFAULT_GEMINI_MODEL;
-      answerIndex = await getAnswerFromGemini(question, options, apiKey, isMultipleAnswer, requiredAnswers, geminiModel);
+      answerIndex = await getAnswerFromGemini(question, options, apiKey, isMultipleAnswer, requiredAnswers, geminiModel, images);
     } else if (modelType === 'chatgpt-web' || modelType === 'gemini-web') {
       const prompt = wrapWebAiPrompt(buildPrompt(question, options, isMultipleAnswer, requiredAnswers));
       const rawText = await askWebAi(modelType, prompt, windowId, originTabId);
@@ -426,7 +470,7 @@ async function handleGetAnswer(question, options, modelType, isMultipleAnswer = 
   }
 }
 
-async function handleGetMatchingAnswer(rows, modelType, windowId, originTabId) {
+async function handleGetMatchingAnswer(rows, modelType, windowId, originTabId, images = []) {
   try {
     const settings = await chrome.storage.sync.get(['geminiApiKey', 'openAiApiKey', 'geminiModel']);
     let rowAnswers;
@@ -436,14 +480,14 @@ async function handleGetMatchingAnswer(rows, modelType, windowId, originTabId) {
       if (!apiKey) {
         throw new Error('OpenAI API key not configured. Please set it in the extension popup.');
       }
-      rowAnswers = await getMatchingAnswerFromOpenAI(rows, apiKey);
+      rowAnswers = await getMatchingAnswerFromOpenAI(rows, apiKey, images);
     } else if (modelType === 'gemini') {
       const apiKey = settings.geminiApiKey;
       if (!apiKey) {
         throw new Error('Gemini API key not configured. Please set it in the extension popup.');
       }
       const geminiModel = settings.geminiModel || DEFAULT_GEMINI_MODEL;
-      rowAnswers = await getMatchingAnswerFromGemini(rows, apiKey, geminiModel);
+      rowAnswers = await getMatchingAnswerFromGemini(rows, apiKey, geminiModel, images);
     } else if (modelType === 'chatgpt-web' || modelType === 'gemini-web') {
       const rawText = await askWebAi(modelType, wrapWebAiPrompt(buildMatchingPrompt(rows)), windowId, originTabId);
       rowAnswers = parseMatchingAnswer(rawText, rows);
@@ -508,15 +552,13 @@ async function requestGeminiModel(model, requestBody, apiKey) {
   }
 }
 
-async function callGeminiApi(prompt, systemInstruction, apiKey, model = DEFAULT_GEMINI_MODEL) {
+async function callGeminiApi(prompt, systemInstruction, apiKey, model = DEFAULT_GEMINI_MODEL, images = []) {
   const requestBody = {
     systemInstruction: {
       parts: [{ text: systemInstruction }]
     },
     contents: [{
-      parts: [{
-        text: prompt
-      }]
+      parts: buildGeminiContentParts(prompt, images)
     }],
     generationConfig: {
       temperature: temperature,
@@ -573,17 +615,18 @@ async function callGeminiApi(prompt, systemInstruction, apiKey, model = DEFAULT_
   return answerText;
 }
 
-async function getAnswerFromGemini(question, options, apiKey, isMultipleAnswer = false, requiredAnswers = 1, model = DEFAULT_GEMINI_MODEL) {
-  const prompt = buildPrompt(question, options, isMultipleAnswer, requiredAnswers);
-  const answerText = await callGeminiApi(prompt, SYSTEM_PROMPT, apiKey, model);
+async function getAnswerFromGemini(question, options, apiKey, isMultipleAnswer = false, requiredAnswers = 1, model = DEFAULT_GEMINI_MODEL, images = []) {
+  const resolvedImages = await resolveImages(images);
+  const prompt = buildPrompt(question, options, isMultipleAnswer, requiredAnswers, resolvedImages.length > 0);
+  const answerText = await callGeminiApi(prompt, SYSTEM_PROMPT, apiKey, model, resolvedImages);
   console.log('Gemini answer text:', answerText);
   return parseAnswerLetters(answerText, options, isMultipleAnswer, requiredAnswers);
 }
 
-async function getAnswerFromOpenAI(question, options, apiKey, isMultipleAnswer = false, requiredAnswers = 1) {
+async function getAnswerFromOpenAI(question, options, apiKey, isMultipleAnswer = false, requiredAnswers = 1, images = []) {
   const url = 'https://api.openai.com/v1/chat/completions';
-
-  const prompt = buildPrompt(question, options, isMultipleAnswer, requiredAnswers);
+  const resolvedImages = await resolveImages(images);
+  const prompt = buildPrompt(question, options, isMultipleAnswer, requiredAnswers, resolvedImages.length > 0);
 
   const requestBody = {
     model: 'gpt-4o-mini',
@@ -594,7 +637,7 @@ async function getAnswerFromOpenAI(question, options, apiKey, isMultipleAnswer =
       },
       {
         role: 'user',
-        content: prompt
+        content: buildOpenAiUserContent(prompt, resolvedImages)
       }
     ],
     temperature: temperature,
@@ -650,14 +693,15 @@ async function getAnswerFromOpenAI(question, options, apiKey, isMultipleAnswer =
   return parseAnswerLetters(answerText, options, isMultipleAnswer, requiredAnswers);
 }
 
-async function getMatchingAnswerFromOpenAI(rows, apiKey) {
-  const prompt = buildMatchingPrompt(rows);
+async function getMatchingAnswerFromOpenAI(rows, apiKey, images = []) {
+  const resolvedImages = await resolveImages(images);
+  const prompt = buildMatchingPrompt(rows, resolvedImages.length > 0);
   const url = 'https://api.openai.com/v1/chat/completions';
   const requestBody = {
     model: 'gpt-4o-mini',
     messages: [
       { role: 'system', content: MATCHING_SYSTEM_PROMPT },
-      { role: 'user', content: prompt }
+      { role: 'user', content: buildOpenAiUserContent(prompt, resolvedImages) }
     ],
     temperature: temperature,
     top_p: top_p,
@@ -688,8 +732,9 @@ async function getMatchingAnswerFromOpenAI(rows, apiKey) {
   return parseMatchingAnswer(answerText, rows);
 }
 
-async function getMatchingAnswerFromGemini(rows, apiKey, model = DEFAULT_GEMINI_MODEL) {
-  const prompt = buildMatchingPrompt(rows);
-  const answerText = await callGeminiApi(prompt, MATCHING_SYSTEM_PROMPT, apiKey, model);
+async function getMatchingAnswerFromGemini(rows, apiKey, model = DEFAULT_GEMINI_MODEL, images = []) {
+  const resolvedImages = await resolveImages(images);
+  const prompt = buildMatchingPrompt(rows, resolvedImages.length > 0);
+  const answerText = await callGeminiApi(prompt, MATCHING_SYSTEM_PROMPT, apiKey, model, resolvedImages);
   return parseMatchingAnswer(answerText, rows);
 }

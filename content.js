@@ -165,11 +165,144 @@ async function robustClick(element, verify) {
   return !verify || (await waitFor(verify, 500, 30));
 }
 
+function isElementVisible(el, doc = document) {
+  if (!el) return false;
+  const view = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+  if (!view || typeof view.getComputedStyle !== 'function') return true;
+  const style = view.getComputedStyle(el);
+  return !style || (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0');
+}
+
+function isOnQuizSubmissionScreen(targetDoc = document) {
+  if (!targetDoc || !targetDoc.body) return false;
+
+  const submitContainers = findInShadowDOM(
+    '.assessment-submit, assessment-submit-view, .submit-page, [class*="submit-page"]',
+    targetDoc
+  );
+  if (submitContainers.some((el) => isElementVisible(el, targetDoc))) {
+    return true;
+  }
+
+  const textCandidates = findInShadowDOM('h1, h2, h3, h4, p, label, span, div, button', targetDoc);
+  for (const el of textCandidates) {
+    if (el.children && el.children.length > 3) continue;
+    const text = (el.textContent || '').trim();
+    if (!text || text.length > 250) continue;
+    if (isQuizSubmissionScreenText(text) && isElementVisible(el, targetDoc)) {
+      return true;
+    }
+  }
+
+  const strips = findInShadowDOM('assessment-block-strip-view', targetDoc);
+  for (const strip of strips) {
+    const activeSubmitStripBtn = findInShadowDOM('button', strip).find((b) => {
+      const text = (b.textContent || '').trim();
+      const isSubmitPageBtn = /enviar\s+p[áa]gina|submit\s+page/i.test(text);
+      const isActive =
+        b.classList.contains('is-active') ||
+        b.classList.contains('is-selected') ||
+        b.classList.contains('active');
+      return isSubmitPageBtn && isActive;
+    });
+    if (activeSubmitStripBtn && isQuizSubmissionScreenText(shadowAwareText(targetDoc.body))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function findQuestionImageScope(questionElement) {
+  if (!questionElement || !questionElement.closest) return questionElement || document;
+  return questionElement.closest('.abs__slide, .block__container, .block, block-view') || questionElement;
+}
+
+async function captureImageElement(img) {
+  const rawSrc = (img.currentSrc || img.src || (img.getAttribute && img.getAttribute('src')) || '').trim();
+  if (!rawSrc) return null;
+
+  if (rawSrc.startsWith('data:image/')) {
+    const match = rawSrc.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/i);
+    if (match) {
+      return { mimeType: match[1], data: match[2] };
+    }
+  }
+
+  try {
+    if (img.naturalWidth > 0 && img.naturalHeight > 0 && typeof document !== 'undefined' && document.createElement) {
+      const canvas = document.createElement('canvas');
+      if (canvas && typeof canvas.getContext === 'function') {
+        const scale = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+          const commaIdx = dataUrl.indexOf(',');
+          if (commaIdx !== -1) {
+            return { mimeType: 'image/jpeg', data: dataUrl.slice(commaIdx + 1) };
+          }
+        }
+      }
+    }
+  } catch {
+    // Canvas tainted or unavailable — fall back to URL fetch in background.js.
+  }
+
+  try {
+    const baseHref = (typeof window !== 'undefined' && window.location && window.location.href) || 'https://www.netacad.com/';
+    const resolvedUrl = new URL(rawSrc, baseHref).href;
+    return { url: resolvedUrl };
+  } catch {
+    return null;
+  }
+}
+
+async function extractImagesFromContainer(scopeElement) {
+  if (!scopeElement) return [];
+  const imgs = findInShadowDOM('img', scopeElement);
+  const seenSrcs = new Set();
+  const captured = [];
+  const doc = scopeElement.ownerDocument || document;
+
+  for (const img of imgs) {
+    if (captured.length >= 3) break;
+    const rawSrc = (img.currentSrc || img.src || (img.getAttribute && img.getAttribute('src')) || '').trim();
+    if (!rawSrc) continue;
+    if (/\/sfa-assets\/images\/svg\/|icon|logo|avatar/i.test(rawSrc)) continue;
+    if (img.getAttribute && img.getAttribute('aria-hidden') === 'true') continue;
+    if (!isElementVisible(img, doc)) continue;
+
+    const rect = typeof img.getBoundingClientRect === 'function' ? img.getBoundingClientRect() : { width: 0, height: 0 };
+    if (
+      (img.naturalWidth > 0 && img.naturalWidth < 60 && img.naturalHeight > 0 && img.naturalHeight < 60) ||
+      (rect.width > 0 && rect.width < 60 && rect.height > 0 && rect.height < 60)
+    ) {
+      continue;
+    }
+
+    if (seenSrcs.has(rawSrc)) continue;
+    seenSrcs.add(rawSrc);
+
+    const item = await captureImageElement(img);
+    if (item) captured.push(item);
+  }
+
+  return captured;
+}
+
 // Function to extract question and options (based on iframe.js)
 function extractMcqQuestionData() {
   console.log('=== Starting Question Extraction ===');
 
   try {
+    if (isOnQuizSubmissionScreen(document)) {
+      console.log('ℹ️ Assessment submission screen detected; skipping MCQ extraction.');
+      return null;
+    }
+
     // Find ALL mcq-view elements and pick the visible/active one
     console.log('🔍 Searching for active mcq-view...');
 
@@ -350,7 +483,8 @@ function extractMcqQuestionData() {
       question: questionText,
       options: options,
       isMultipleAnswer: isMultipleAnswer,
-      requiredAnswers: requiredAnswers
+      requiredAnswers: requiredAnswers,
+      containerElement: mcqViewElement
     };
 
   } catch (error) {
@@ -418,7 +552,7 @@ function extractMatchingQuestionData() {
 
     console.log(`✅ Extracted ${rowsWithOptions.length} matching rows`);
     console.log('=== Matching Extraction Complete ===\n');
-    return { isMatching: true, rows: rowsWithOptions };
+    return { isMatching: true, rows: rowsWithOptions, containerElement: widget };
   } catch (error) {
     console.error('❌ Error during matching extraction:', error);
     return null;
@@ -888,8 +1022,13 @@ function createModuleWalkerButton(targetDocument) {
 // highlights). Shared by the single-question buttons and the full-quiz Web
 // AI auto-solve loop so both apply an answer identically.
 async function fetchAndApplyAnswer(questionData, modelType) {
+  const images =
+    modelType === 'gemini' || modelType === 'gpt'
+      ? await extractImagesFromContainer(findQuestionImageScope(questionData.containerElement))
+      : [];
+
   const message = questionData.isMatching
-    ? { action: 'getAnswer', isMatching: true, rows: questionData.rows, modelType: modelType }
+    ? { action: 'getAnswer', isMatching: true, rows: questionData.rows, modelType: modelType, images }
     : {
         action: 'getAnswer',
         question: questionData.question,
@@ -897,6 +1036,7 @@ async function fetchAndApplyAnswer(questionData, modelType) {
         modelType: modelType,
         isMultipleAnswer: questionData.isMultipleAnswer,
         requiredAnswers: questionData.requiredAnswers,
+        images,
       };
 
   const response = await chrome.runtime.sendMessage(message);
@@ -976,6 +1116,14 @@ async function autoSolveQuiz(button, modelType, originalIcon) {
     }
 
     while (!quizAutoSolveState.stopRequested) {
+      if (isOnQuizSubmissionScreen(document)) {
+        finish(
+          `Done — solved ${solvedCount} question(s). Review and submit your assessment.`,
+          6000
+        );
+        break;
+      }
+
       const questionData = extractQuestionDataSync();
       if (!questionData) {
         finish(
@@ -1015,8 +1163,19 @@ async function autoSolveQuiz(button, modelType, originalIcon) {
         break;
       }
 
+      if (progress && progress.current >= progress.total) {
+        updateOverlay(`Solved ${progress.current} of ${progress.total} — finalizing…`, overlayOpts.overlayId);
+        await waitFor(() => isOnQuizSubmissionScreen(document) || !getQuizProgress(), 3000, 100);
+        finish(
+          `Done — solved ${solvedCount} of ${progress.total} question(s). Review and submit your assessment.`,
+          6000
+        );
+        break;
+      }
+
       updateOverlay(`Solved ${solvedCount}${progress ? ` of ${progress.total}` : ''} — waiting for next question…`, overlayOpts.overlayId);
       const advanced = await waitFor(() => {
+        if (isOnQuizSubmissionScreen(document)) return true;
         const nextProgress = getQuizProgress();
         if (progress && nextProgress) {
           return nextProgress.current !== progress.current;

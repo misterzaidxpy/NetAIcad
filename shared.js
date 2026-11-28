@@ -2,15 +2,19 @@
 // and Node unit tests in tests/. Loaded in the service worker via importScripts,
 // in content scripts via manifest.json, and in Node via require().
 
-function buildPrompt(question, options, isMultipleAnswer, requiredAnswers) {
+const IMAGE_INSTRUCTION_PREFIX =
+  'NOTE: Image(s)/exhibit from this question are attached. Carefully inspect all diagrams, topology labels, IP addresses, tables, and CLI output in the image(s) before answering.\n\n';
+
+function buildPrompt(question, options, isMultipleAnswer, requiredAnswers, hasImages = false) {
   const letters = options.map((_, idx) => String.fromCharCode(65 + idx));
   const formattedOptions = options
     .map((opt, idx) => `${letters[idx]}. ${opt}`)
     .join('\n');
   const availableLetters = letters.join(', ');
+  const prefix = hasImages ? IMAGE_INSTRUCTION_PREFIX : '';
 
   if (isMultipleAnswer) {
-    return `IMPORTANT: This is a multiple-answer question. You MUST select EXACTLY ${requiredAnswers} correct answer(s). Not more, not less.
+    return `${prefix}IMPORTANT: This is a multiple-answer question. You MUST select EXACTLY ${requiredAnswers} correct answer(s). Not more, not less.
 
 CRITICAL RULES:
 1. You MUST provide EXACTLY ${requiredAnswers} letters
@@ -27,7 +31,7 @@ ${formattedOptions}
 Answer with EXACTLY ${requiredAnswers} letter(s) separated by commas:`;
   }
 
-  return `Answer this question with ONLY ONE letter from the available options: ${availableLetters}
+  return `${prefix}Answer this question with ONLY ONE letter from the available options: ${availableLetters}
 
 CRITICAL RULES:
 1. Output ONLY ONE letter
@@ -66,7 +70,7 @@ function parseAnswerLetters(rawText, options, isMultipleAnswer, requiredAnswers)
   return letterMatch[0].charCodeAt(0) - 65;
 }
 
-function buildMatchingPrompt(rows) {
+function buildMatchingPrompt(rows, hasImages = false) {
   const rowsFormatted = rows
     .map((row, idx) => {
       const optionsFormatted = row.options
@@ -75,8 +79,9 @@ function buildMatchingPrompt(rows) {
       return `Row ${idx + 1}: "${row.prompt}"\nOptions for Row ${idx + 1}:\n${optionsFormatted}`;
     })
     .join('\n\n');
+  const prefix = hasImages ? IMAGE_INSTRUCTION_PREFIX : '';
 
-  return `This is a matching question. For each numbered row, pick the single best-matching option from that row's own option list.
+  return `${prefix}This is a matching question. For each numbered row, pick the single best-matching option from that row's own option list.
 
 CRITICAL RULES:
 1. Output EXACTLY one line per row, in the format "Row N: <option text>"
@@ -264,6 +269,41 @@ function extractGeminiResponseText(data) {
     .trim();
 }
 
+function isQuizSubmissionScreenText(text) {
+  return /enviar\s+minha\s+avalia[çc][ãa]o|sim,\s*confirmo\s+meu\s+envio|tem\s+certeza\s+de\s+que\s+deseja\s+enviar|submit\s+my\s+assessment|confirm\s+my\s+submission|are\s+you\s+sure\s+you\s+want\s+to\s+submit|enviar\s+mi\s+evaluaci[óo]n/i.test(
+    text || ''
+  );
+}
+
+function buildGeminiContentParts(prompt, images = []) {
+  const parts = [];
+  if (Array.isArray(images)) {
+    for (const img of images) {
+      if (img && typeof img.mimeType === 'string' && img.mimeType && typeof img.data === 'string' && img.data) {
+        parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+      }
+    }
+  }
+  parts.push({ text: prompt });
+  return parts;
+}
+
+function buildOpenAiUserContent(prompt, images = []) {
+  const validImages = Array.isArray(images)
+    ? images.filter((img) => img && typeof img.mimeType === 'string' && img.mimeType && typeof img.data === 'string' && img.data)
+    : [];
+  if (validImages.length === 0) {
+    return prompt;
+  }
+  return [
+    { type: 'text', text: prompt },
+    ...validImages.map((img) => ({
+      type: 'image_url',
+      image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+    })),
+  ];
+}
+
 // Expose to Node for unit tests; ignored by the browser (module is undefined there).
 if (typeof module !== 'undefined') {
   module.exports = {
@@ -285,5 +325,8 @@ if (typeof module !== 'undefined') {
     isExcludedRevealButtonText,
     isNotSelectedDropdownText,
     extractGeminiResponseText,
+    isQuizSubmissionScreenText,
+    buildGeminiContentParts,
+    buildOpenAiUserContent,
   };
 }

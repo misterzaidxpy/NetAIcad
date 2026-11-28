@@ -242,6 +242,7 @@ function loadContentContext({ topDoc }) {
     requestAnimationFrame: (cb) => setTimeout(cb, 0),
     MutationObserver: class { observe() {} },
     Event: class { constructor(type) { this.type = type; } },
+    URL,
     RegExp,
     Array,
     Set,
@@ -629,4 +630,89 @@ test('handleVideoSection mutes, seeks to end, and dispatches timeupdate and ende
   assert.equal(videoEl.currentTime, 119.75);
   assert.equal(dispatched.includes('timeupdate'), true);
   assert.equal(dispatched.includes('ended'), true);
+});
+
+test('isOnQuizSubmissionScreen detects "Enviar minha avaliação" and blocks hidden mcq-view extraction', () => {
+  const hiddenMcq = makeElement({
+    tagName: 'MCQ-VIEW',
+    children: [
+      makeElement({
+        tagName: 'DIV',
+        className: 'component__inner mcq__inner',
+        children: [
+          makeElement({
+            tagName: 'DIV',
+            className: 'component__header-container',
+            children: [
+              makeElement({
+                tagName: 'BASE-VIEW',
+                children: [
+                  makeElement({
+                    tagName: 'DIV',
+                    className: 'component__body-inner mcq__body-inner',
+                    textContent: 'Questão 20',
+                  }),
+                ],
+              }),
+            ],
+          }),
+          makeElement({
+            tagName: 'DIV',
+            className: 'mcq__item',
+            children: [makeElement({ tagName: 'DIV', className: 'mcq__item-text-inner', textContent: 'A' })],
+          }),
+        ],
+      }),
+    ],
+  });
+  const submitScreenHeading = makeElement({ tagName: 'H2', textContent: 'Enviar minha avaliação' });
+  const topDoc = makeDoc({ bodyChildren: [hiddenMcq, submitScreenHeading] });
+  const ctx = loadContentContext({ topDoc });
+
+  assert.equal(ctx.isOnQuizSubmissionScreen(topDoc), true);
+  assert.equal(ctx.extractMcqQuestionData(), null);
+});
+
+test('extractImagesFromContainer captures exhibit images and skips tiny/UI icons', async () => {
+  const exhibitImg = makeElement({
+    tagName: 'IMG',
+    attrs: { src: 'data:image/png;base64,iVBORw0KGgo=' },
+  });
+  exhibitImg.naturalWidth = 640;
+  exhibitImg.naturalHeight = 360;
+  exhibitImg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 360 });
+
+  const tinyIcon = makeElement({
+    tagName: 'IMG',
+    attrs: { src: 'https://www.netacad.com/assets/diagram-small.png' },
+  });
+  tinyIcon.naturalWidth = 24;
+  tinyIcon.naturalHeight = 24;
+  tinyIcon.getBoundingClientRect = () => ({ left: 0, top: 0, width: 24, height: 24 });
+
+  const sfaUiIcon = makeElement({
+    tagName: 'IMG',
+    attrs: { src: '/sfa-assets/images/svg/ico_completed.svg' },
+  });
+  sfaUiIcon.naturalWidth = 100;
+  sfaUiIcon.naturalHeight = 100;
+  sfaUiIcon.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 });
+
+  const block = makeElement({
+    tagName: 'DIV',
+    className: 'block__container',
+    children: [
+      exhibitImg,
+      tinyIcon,
+      sfaUiIcon,
+      makeElement({ tagName: 'MCQ-VIEW' }),
+    ],
+  });
+  const topDoc = makeDoc({ bodyChildren: [block] });
+  const ctx = loadContentContext({ topDoc });
+
+  const images = await ctx.extractImagesFromContainer(ctx.findQuestionImageScope(block.querySelector('mcq-view')));
+  assert.equal(images.length, 1);
+  assert.equal(images[0].mimeType, 'image/png');
+  assert.equal(images[0].data, 'iVBORw0KGgo=');
 });

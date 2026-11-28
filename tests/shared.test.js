@@ -19,6 +19,9 @@ const {
   isExcludedRevealButtonText,
   isNotSelectedDropdownText,
   extractGeminiResponseText,
+  isQuizSubmissionScreenText,
+  buildGeminiContentParts,
+  buildOpenAiUserContent,
 } = require('../shared.js');
 
 test('buildPrompt formats a single-answer question with lettered options', () => {
@@ -199,4 +202,38 @@ test('extractGeminiResponseText ignores thinking parts and extracts final answer
   };
   assert.equal(extractGeminiResponseText(responseWithThought), 'B');
   assert.equal(extractGeminiResponseText({ candidates: [] }), '');
+});
+
+test('buildPrompt and buildMatchingPrompt prepend image note only when hasImages is true', () => {
+  const plain = buildPrompt('Q?', ['1', '2'], false, 1);
+  const withImg = buildPrompt('Q?', ['1', '2'], false, 1, true);
+  assert.doesNotMatch(plain, /Image\(s\)\/exhibit/);
+  assert.match(withImg, /^NOTE: Image\(s\)\/exhibit from this question are attached/);
+
+  const matchPlain = buildMatchingPrompt([{ prompt: 'A', options: ['1'] }]);
+  const matchImg = buildMatchingPrompt([{ prompt: 'A', options: ['1'] }], true);
+  assert.doesNotMatch(matchPlain, /Image\(s\)\/exhibit/);
+  assert.match(matchImg, /^NOTE: Image\(s\)\/exhibit from this question are attached/);
+});
+
+test('isQuizSubmissionScreenText detects PT-BR and EN submission screens', () => {
+  assert.equal(isQuizSubmissionScreenText('Enviar minha avaliação'), true);
+  assert.equal(isQuizSubmissionScreenText('Sim, confirmo meu envio'), true);
+  assert.equal(isQuizSubmissionScreenText('Submit my assessment'), true);
+  assert.equal(isQuizSubmissionScreenText('Qual protocolo resolve IP em MAC?'), false);
+});
+
+test('buildGeminiContentParts and buildOpenAiUserContent format multimodal payloads cleanly', () => {
+  const imgs = [{ mimeType: 'image/png', data: 'QUJD' }];
+  assert.deepEqual(buildGeminiContentParts('Prompt?', []), [{ text: 'Prompt?' }]);
+  assert.deepEqual(buildGeminiContentParts('Prompt?', imgs), [
+    { inlineData: { mimeType: 'image/png', data: 'QUJD' } },
+    { text: 'Prompt?' },
+  ]);
+
+  assert.equal(buildOpenAiUserContent('Prompt?', []), 'Prompt?');
+  assert.deepEqual(buildOpenAiUserContent('Prompt?', imgs), [
+    { type: 'text', text: 'Prompt?' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,QUJD' } },
+  ]);
 });
