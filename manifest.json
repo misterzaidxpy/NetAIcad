@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "netAIcad | AI Powered Netacad Quiz Helper",
-  "version": "1.0",
+  "version": "1.1",
   "description": "netAIcad is an AI-powered quiz helper for Netacad that highlights correct answers",
   "permissions": [
     "storage",
@@ -31,7 +31,7 @@
       "matches": [
         "*://*.netacad.com/*"
       ],
-      "js": ["content.js"],
+      "js": ["shared.js", "content.js"],
       "css": ["content.css"],
       "all_frames": true,
       "run_at": "document_idle"
