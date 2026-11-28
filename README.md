@@ -6,7 +6,7 @@
 
 - 🤖 **Three ways to solve a quiz**:
   - **OpenAI GPT-4o Mini** — via your own API key
-  - **Google Gemini (`gemini-3.8-flash` / `gemini-3.5-flash-lite`)** — via your own Google AI Studio API key (Free Tier supported, model selectable in popup)
+  - **Google Gemini (`gemini-3.5-flash-lite` / `gemini-3.8-flash`)** — via your own Google AI Studio API key (Free Tier supported, model selectable in popup, with automatic fallback on 503 high demand)
   - **🌐 Web AI (ChatGPT)** — no API key at all. Drives the real `chatgpt.com` web UI in a tab for you and **auto-solves the entire quiz end-to-end** (every question, submitted automatically, no manual clicking per question)
 - 🔄 **Full-quiz auto-solve for API providers too** — enabled by default for GPT and Gemini (toggleable in the popup); click the button once to solve every remaining question, or click again to stop
 - 🌍 **Multilingual & Light/Shadow DOM Netacad support** — works across English, Portuguese (PT-BR), and Spanish Netacad courses, including both Light DOM and Shadow DOM Adapt/sgpulse components
@@ -55,7 +55,7 @@
 **Google Gemini** (⭐ FREE tier available)
 - Sign up at [Google AI Studio](https://aistudio.google.com/apikey)
 - Get your free API key
-- Select `Gemini 3.8 Flash` (recommended Free Tier) or `Gemini 3.5 Flash-Lite` (fastest Free Tier) in the extension popup
+- Select `Gemini 3.5 Flash-Lite` (recommended Free Tier default) or `Gemini 3.8 Flash` in the extension popup (automatic fallback on HTTP 503 high demand)
 
 Then, in the extension popup:
 

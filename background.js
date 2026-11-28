@@ -21,7 +21,9 @@ End.
 const MATCHING_SYSTEM_PROMPT =
   "You are answering a matching question. Follow the exact output format requested in the user's prompt — one 'Row N: <option text>' line per row, nothing else.";
 
-const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash'];
+const GEMINI_REQUEST_TIMEOUT_MS = 25000;
 
 const temperature = 0;
 const top_p = 1.0;
@@ -445,9 +447,57 @@ async function handleGetMatchingAnswer(rows, modelType, windowId, originTabId) {
   }
 }
 
-async function callGeminiApi(prompt, systemInstruction, apiKey, model = DEFAULT_GEMINI_MODEL) {
+async function requestGeminiModel(model, requestBody, apiKey) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), GEMINI_REQUEST_TIMEOUT_MS);
+
+    let response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal
+      });
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        const timeoutErr = new Error(`Gemini API request timed out (${model}).`);
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if ((response.status === 429 || response.status === 503) && attempt < 2) {
+      const retryAfter = response.headers.get('Retry-After');
+      const retrySec = retryAfter !== null ? Number(retryAfter) : NaN;
+      const delayMs = !Number.isNaN(retrySec) && retrySec > 0
+        ? Math.max(500, retrySec * 1000)
+        : 1500 * (attempt + 1);
+      await new Promise((r) => setTimeout(r, delayMs));
+      continue;
+    }
+
+    const data = await response.json();
+    if (!response.ok) {
+      console.error('Gemini API error response:', data);
+      const apiErr = new Error(`Gemini API error (${model}): ${data.error?.message || response.statusText}`);
+      apiErr.status = response.status;
+      throw apiErr;
+    }
+    return data;
+  }
+}
+
+async function callGeminiApi(prompt, systemInstruction, apiKey, model = DEFAULT_GEMINI_MODEL) {
   const requestBody = {
     systemInstruction: {
       parts: [{ text: systemInstruction }]
@@ -470,34 +520,25 @@ async function callGeminiApi(prompt, systemInstruction, apiKey, model = DEFAULT_
     ]
   };
 
+  const modelsToTry = [model, ...GEMINI_FALLBACK_MODELS.filter((m) => m !== model)];
   let data;
-  for (let attempt = 0; attempt <= 3; attempt++) {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey
-      },
-      body: JSON.stringify(requestBody)
-    });
-
-    if ((response.status === 429 || response.status === 503) && attempt < 3) {
-      const retryAfter = response.headers.get('Retry-After');
-      const retrySec = retryAfter !== null ? Number(retryAfter) : NaN;
-      const delayMs = !Number.isNaN(retrySec) && retrySec > 0
-        ? Math.max(500, retrySec * 1000)
-        : 2000 * (attempt + 1);
-      await new Promise((r) => setTimeout(r, delayMs));
-      continue;
+  let lastErr;
+  for (const candidateModel of modelsToTry) {
+    try {
+      data = await requestGeminiModel(candidateModel, requestBody, apiKey);
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (err && (err.status === 503 || err.status === 504)) {
+        console.warn(`Gemini model ${candidateModel} unavailable (${err.status}), trying fallback...`);
+        continue;
+      }
+      throw err;
     }
+  }
 
-    data = await response.json();
-
-    if (!response.ok) {
-      console.error('Gemini API error response:', data);
-      throw new Error(`Gemini API error (${model}): ${data.error?.message || response.statusText}`);
-    }
-    break;
+  if (!data) {
+    throw lastErr || new Error('Gemini API request failed across all fallback models.');
   }
 
   if (!data || typeof data !== 'object' || !data.candidates || data.candidates.length === 0) {
