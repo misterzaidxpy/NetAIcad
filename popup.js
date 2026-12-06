@@ -1,7 +1,12 @@
 // Popup script for configuration
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
 document.addEventListener('DOMContentLoaded', async () => {
   const openAiApiKeyInput = document.getElementById('openAiApiKey');
   const geminiApiKeyInput = document.getElementById('geminiApiKey');
+  const geminiModelSelect = document.getElementById('geminiModel');
+  const autoSolveApiCheckbox = document.getElementById('autoSolveApi');
+  const walkClickResourcesCheckbox = document.getElementById('walkClickResources');
   const saveBtn = document.getElementById('saveBtn');
   const statusDiv = document.getElementById('status');
   const testOpenAiBtn = document.getElementById('testOpenAi');
@@ -12,7 +17,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Load saved settings
   const settings = await chrome.storage.sync.get([
     'openAiApiKey',
-    'geminiApiKey'
+    'geminiApiKey',
+    'geminiModel',
+    'autoSolveApi',
+    'walkClickResources',
   ]);
 
   if (settings.openAiApiKey) {
@@ -23,21 +31,31 @@ document.addEventListener('DOMContentLoaded', async () => {
     geminiApiKeyInput.value = settings.geminiApiKey;
   }
 
+  const savedModel = settings.geminiModel || DEFAULT_GEMINI_MODEL;
+  if ([...geminiModelSelect.options].some((opt) => opt.value === savedModel)) {
+    geminiModelSelect.value = savedModel;
+  } else {
+    geminiModelSelect.value = DEFAULT_GEMINI_MODEL;
+  }
+
+  autoSolveApiCheckbox.checked = Boolean(settings.autoSolveApi);
+  walkClickResourcesCheckbox.checked = Boolean(settings.walkClickResources);
+
   // Save settings
   saveBtn.addEventListener('click', async () => {
     const openAiApiKey = openAiApiKeyInput.value.trim();
     const geminiApiKey = geminiApiKeyInput.value.trim();
-
-    // Validation - at least one API key is required
-    if (!openAiApiKey && !geminiApiKey) {
-      showStatus('Please enter at least one API key', 'error');
-      return;
-    }
+    const geminiModel = geminiModelSelect.value || DEFAULT_GEMINI_MODEL;
+    const autoSolveApi = autoSolveApiCheckbox.checked;
+    const walkClickResources = walkClickResourcesCheckbox.checked;
 
     try {
       await chrome.storage.sync.set({
-        openAiApiKey: openAiApiKey,
-        geminiApiKey: geminiApiKey
+        openAiApiKey,
+        geminiApiKey,
+        geminiModel,
+        autoSolveApi,
+        walkClickResources,
       });
 
       showStatus('Settings saved successfully!', 'success');
@@ -73,7 +91,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  // Test Gemini API key
+  // Test Gemini API key and selected model
   testGeminiBtn.addEventListener('click', async () => {
     const key = geminiApiKeyInput.value.trim();
     if (!key) {
@@ -81,17 +99,21 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
+    const selectedModel = geminiModelSelect.value || DEFAULT_GEMINI_MODEL;
     setTesting(testGeminiBtn, true);
     try {
       const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${key}`
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(selectedModel)}`,
+        {
+          headers: { 'x-goog-api-key': key }
+        }
       );
 
       if (response.ok) {
         showTestStatus(geminiStatus, true, 'Valid');
       } else {
         const data = await response.json().catch(() => ({}));
-        showTestStatus(geminiStatus, false, data.error?.message || 'Invalid key');
+        showTestStatus(geminiStatus, false, data.error?.message || 'Invalid key or model');
       }
     } catch (error) {
       showTestStatus(geminiStatus, false, 'Network error');

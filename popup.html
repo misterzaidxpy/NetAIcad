@@ -43,19 +43,56 @@
       display: flex;
       gap: 6px;
     }
-    .input-row input {
+    .input-row input,
+    .field select {
       flex: 1;
       min-width: 0;
       padding: 7px 9px;
       border: 1px solid #d0d7de;
       border-radius: 6px;
       font-size: 13px;
+      background: #ffffff;
+      color: #1f2328;
+    }
+    .input-row input {
       font-family: ui-monospace, Menlo, Consolas, monospace;
     }
-    .input-row input:focus {
+    .field select {
+      width: 100%;
+    }
+    .input-row input:focus,
+    .field select:focus {
       outline: none;
       border-color: #0066cc;
       box-shadow: 0 0 0 2px rgba(0, 102, 204, 0.15);
+    }
+    .checkbox-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      margin-bottom: 12px;
+      padding: 8px 10px;
+      background: #f6f8fa;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .checkbox-row input[type="checkbox"] {
+      margin-top: 2px;
+      cursor: pointer;
+    }
+    .checkbox-row .checkbox-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: #1f2328;
+      display: block;
+    }
+    .checkbox-row .checkbox-hint {
+      font-size: 11px;
+      color: #57606a;
+      line-height: 1.35;
+      display: block;
+      margin-top: 2px;
     }
     .test-btn {
       flex-shrink: 0;
@@ -172,19 +209,44 @@
   </div>
 
   <div class="field">
-    <label for="geminiApiKey">Gemini API Key</label>
+    <label for="geminiApiKey">Gemini API Key (Google AI Studio)</label>
     <div class="input-row">
-      <input type="password" id="geminiApiKey" placeholder="AIza...">
+      <input type="password" id="geminiApiKey" placeholder="AIza... or AQ....">
       <button type="button" class="test-btn" id="testGemini">Test</button>
     </div>
     <div class="field-footer">
-      <a href="https://makersuite.google.com/app/apikey" target="_blank">Get key</a>
+      <a href="https://aistudio.google.com/apikey" target="_blank">Get free key</a>
       <span class="test-status" id="geminiStatus"></span>
     </div>
   </div>
 
+  <div class="field">
+    <label for="geminiModel">Gemini Model</label>
+    <select id="geminiModel">
+      <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Free Tier — Recommended)</option>
+      <option value="gemini-3.8-flash">Gemini 3.8 Flash (Free Tier)</option>
+      <option value="gemini-2.5-flash">Gemini 2.5 Flash (Legacy)</option>
+    </select>
+  </div>
+
+  <label class="checkbox-row" for="autoSolveApi">
+    <input type="checkbox" id="autoSolveApi">
+    <span>
+      <span class="checkbox-label">Auto-solve entire quiz (GPT / Gemini)</span>
+      <span class="checkbox-hint">Automatically solves all remaining questions in a quiz. Click the button again to stop.</span>
+    </span>
+  </label>
+
+  <label class="checkbox-row" for="walkClickResources">
+    <input type="checkbox" id="walkClickResources">
+    <span>
+      <span class="checkbox-label">Click resource/download links during module walk</span>
+      <span class="checkbox-hint">Off by default to avoid unexpected file downloads or opening extra tabs.</span>
+    </span>
+  </label>
+
   <div class="info" style="margin-bottom: 10px;">
-    🌐 <strong>Web AI</strong> (no API key needed): the quiz page's "Web AI" button opens a real ChatGPT/Gemini tab for you. Make sure you're logged in there.
+    🌐 <strong>Web AI</strong> (no API key needed): the quiz page's "Web AI" button opens a real ChatGPT tab for you. Make sure you're logged in there.
   </div>
 
   <button id="saveBtn" class="save-btn">Save Settings</button>
