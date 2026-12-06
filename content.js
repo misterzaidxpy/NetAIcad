@@ -384,7 +384,9 @@ function extractMcqQuestionData() {
 
     console.log('✅ Found mcq-view container');
 
-    // Now extract question and options (supports both Shadow DOM and Light DOM Adapt components)
+    // Now extract question and options (steps 16-17 from iframe.js)
+    // 16. Get question text
+    // Supports both Shadow DOM and Light DOM Adapt components
     let headerContainer = mcqView.querySelector('.component__header-container');
     if (!headerContainer) {
       console.log('❌ No component__header-container found');
@@ -414,6 +416,7 @@ function extractMcqQuestionData() {
       if (codeComponent) {
         codeText = codeComponent.textContent.trim();
         console.log('📝 Found code snippet:', codeText.substring(0, 150));
+        // Append code to question text
         questionText = questionText + '\n\nCode:\n' + codeText;
       }
     } else {
@@ -456,12 +459,14 @@ function extractMcqQuestionData() {
       };
     });
 
+    // Check for checkbox input type
     // Detect if this is a multiple-answer question (checkbox)
     const firstOption = mcqView.querySelector('.mcq__item');
     let isMultipleAnswer = false;
     let requiredAnswers = 1;
 
     if (firstOption) {
+      // Look for input type (checkbox vs radio)
       const inputElement = firstOption.querySelector('input[type="checkbox"]');
       if (inputElement) {
         isMultipleAnswer = true;
@@ -471,8 +476,10 @@ function extractMcqQuestionData() {
       }
     }
 
-    // Detect number of required answers from question text (EN/PT/ES)
+    // Try to detect number of required answers from question text
     if (isMultipleAnswer) {
+      // Match patterns like "choose two", "select three", "choose 2", etc. (EN/PT/ES)
+      // If still couldn't detect, default to 2 for checkbox questions
       requiredAnswers = detectRequiredAnswers(questionText);
       console.log(`✅ Detected ${requiredAnswers} required answers for checkbox question`);
     }
@@ -894,7 +901,7 @@ function createHelperButton(targetDocument = document) {
       stopQuizAutoSolve();
       return;
     }
-    const { autoSolveApi = true } = await chrome.storage.sync.get({ autoSolveApi: true });
+    const { autoSolveApi = false } = await chrome.storage.sync.get({ autoSolveApi: false });
     if (autoSolveApi) {
       await autoSolveQuiz(gptButton, 'gpt', ICON_GPT);
     } else {
@@ -908,7 +915,7 @@ function createHelperButton(targetDocument = document) {
       stopQuizAutoSolve();
       return;
     }
-    const { autoSolveApi = true } = await chrome.storage.sync.get({ autoSolveApi: true });
+    const { autoSolveApi = false } = await chrome.storage.sync.get({ autoSolveApi: false });
     if (autoSolveApi) {
       await autoSolveQuiz(geminiButton, 'gemini', ICON_GEMINI);
     } else {
@@ -976,8 +983,8 @@ function checkForCourseContent() {
 
   // Netacad keeps every topic's DOM mounted (just toggling visibility), so
   // .js-heading elements from other, currently-hidden topics are still
-  // findable even while a graded quiz is on screen. The question-progress
-  // badge only renders during actual quiz-taking, so use it to suppress the
+  // findable even while a graded quiz is on screen. The "N of M Questions"
+  // / question-progress badge only renders during actual quiz-taking, so use it to suppress the
   // walker button then — and remove it if a quiz starts after the walker
   // button was already added.
   const existingWalkerBtn = iframeDoc.getElementById('netacad-ai-walker-btn');
@@ -1407,9 +1414,24 @@ function getContentIframe() {
   return iframes.find((f) => !!getAccessibleIframeDoc(f)) || null;
 }
 
-// Reads Netacad's own question progress badge (e.g. "1 of 20 Questions" or
-// "1 do 13 Perguntas") — prefers the language-independent .question-label inside
-// <assessment-toolbar-view>, falling back to multilingual regex matching.
+// Reads Netacad's own "N of M Questions" badge (confirmed live, e.g. "1 of
+// 20 Questions" or "1 do 13 Perguntas") — a much more reliable "which question /
+// how many total / did we advance" signal than inferring it from extracted
+// question content, and it also doubles as "is a graded quiz currently being
+// taken" (this badge only renders during quiz-taking, not on reading pages or
+// embedded self-checks). Prefers the language-independent .question-label inside
+// <assessment-toolbar-view>, falling back to multilingual regex matching;
+// shadowAwareText is needed because the badge's digits and "of"/"Questions" text
+// are often split across separate shadow-DOM-nested spans that plain textContent
+// can't see across.
+//
+// This content script instance runs both in the top page (where the quiz
+// content lives inside a nested iframe found via getContentIframe) and, via
+// all_frames, as its own separate instance inside that content iframe
+// itself (where the quiz badge is right there in the local `document`, and
+// getContentIframe finds no further nested iframe to descend into). Handle
+// both: prefer the nested iframe's document when one exists, otherwise fall
+// back to the local document.
 function getQuizProgress() {
   const iframe = getContentIframe();
   const targetDoc = iframe ? getAccessibleIframeDoc(iframe) : document;
@@ -1451,6 +1473,22 @@ function isOutlineTopicButton(button) {
   return /\bsubModuleBtn/.test(button.className || '');
 }
 
+// Locked topics still show their outline "N Prerequisite(s)" chip,
+// concatenated onto the button's textContent with no separating space —
+// walking into one does nothing but waste a navigation attempt, so they're
+// treated like Lab/Practice topics: skipped and surfaced for manual review
+// instead of opened.
+
+// The iframe's document.title reliably contains the current topic's title
+// as "... | 5.1. Exploiting Network-Based Vulnerabilities" (numbered) or
+// "... | Final Project" (plain-named — and confirmed live, a group like
+// "Final Project" renders both its own group-header button AND a topic
+// button with the identical name right after it, so matching must target
+// the *topic* button specifically or it'll resolve to the group itself).
+// Finds that topic's enclosing group header's index in allButtons: for
+// numbered topics, matches the "Module N" heading directly; for
+// plain-named topics, finds the topic-level button by text match and walks
+// backward to the nearest preceding group header.
 function locateCurrentOutlineGroupIndex(allButtons) {
   const iframe = getContentIframe();
   const iframeDoc = getAccessibleIframeDoc(iframe);
@@ -1469,6 +1507,8 @@ function locateCurrentOutlineGroupIndex(allButtons) {
 
   if (!topicTitle) return -1;
 
+  // Match "Module N" anywhere in the string, not followed by another digit
+  // (so "Module 1" doesn't match inside "Module 10"), followed by "." or ":".
   const moduleNum = parseOutlineModuleNumber(topicTitle);
   if (moduleNum) {
     const idx = allButtons.findIndex(
@@ -1516,6 +1556,15 @@ function getCurrentOutlineGroupTopics() {
   }
 
   const groupHeaderButton = allButtons[groupIndex];
+  // The currently-active "Module N" group auto-expands (confirmed live:
+  // aria-expanded="true" plus an "active" class), but single-topic named
+  // groups ("Final Project", "Course Final Exam", a certification exam)
+  // don't get that treatment until a topic inside them has actually been
+  // visited before — until then their topic buttons exist in the DOM (so
+  // extraction below still finds them) but sit at `visibility: hidden`
+  // under the collapsed accordion, silently swallowing any click. Expand
+  // the group's own header first so its topics are real, clickable
+  // elements by the time openTopic() gets to them.
   if (groupHeaderButton.getAttribute('aria-expanded') === 'false') {
     groupHeaderButton.click();
   }
@@ -1525,6 +1574,15 @@ function getCurrentOutlineGroupTopics() {
     if (isOutlineGroupHeaderButton(allButtons[i])) break; // reached the next group
     if (!isOutlineTopicButton(allButtons[i])) continue; // unrelated button in between
 
+    // Plain-named topic (no "N.N." prefix) — e.g. "Final Project", "Final
+    // Test", "End of Course Survey", a certification exam. Strip whichever
+    // status suffix got concatenated onto the button's textContent with no
+    // separating space: either the "N Prerequisite(s)" chip on a locked
+    // topic, or an "N / M" sub-item count (confirmed live, e.g. a "PCEP ...
+    // Certification Exam" topic showing "0 / 5"), mirroring the same
+    // optional fraction the numbered-topic regex above already strips. No
+    // numeric id exists for these, so the (cleaned) name doubles as its own
+    // match key for iframeShowsTopic below.
     const rawText = (allButtons[i].textContent || '').trim();
     const parsed = parseOutlineTopicText(rawText);
     if (!parsed) continue;
@@ -1548,6 +1606,12 @@ function getRemainingTopicsInCurrentModule() {
   if (allTopics.length === 0) {
     throw new Error("Couldn't find the module outline (no topics found in the current module/section).");
   }
+  // Lab/Practice topics are recognizable by their OUTLINE (topic) name and
+  // open external tools the walker doesn't support — never open them.
+  // Locked topics (still showing their "N Prerequisite(s)" chip) can't be
+  // opened yet either. Both are surfaced separately for the caller's
+  // manual-review summary instead of dropped silently (see
+  // getLabPracticeTopicNamesInCurrentModule).
   return allTopics.filter(
     (t) => !t.isCompleted && !t.isLocked && !isLabOrPracticeName(t.name) && !isSurveyOrFinalExamName(t.name)
   );
@@ -1579,10 +1643,17 @@ function iframeShowsTopic(topicMatchKey) {
   if (/^\d+\.\d+$/.test(topicMatchKey)) {
     return topicTitle.startsWith(topicMatchKey) && !/\d/.test(topicTitle.charAt(topicMatchKey.length));
   }
+  // Plain-named topic (e.g. "Final Project") — no numeric id to bounds-check,
+  // compare the whole topic title text instead.
   return topicTitle === topicMatchKey || topicTitle.startsWith(topicMatchKey);
 }
 
 async function openTopic(topic) {
+  // getCurrentOutlineGroupTopics already fires the group-expand click when
+  // needed, but that's a synchronous DOM click against a React-controlled
+  // accordion — give its visibility update a moment to actually land before
+  // trying to click the (until now hidden) topic button itself. Resolves
+  // immediately when the topic was already visible (the common case).
   await waitFor(() => {
     const style = window.getComputedStyle(topic.button);
     return (
@@ -1596,6 +1667,12 @@ async function openTopic(topic) {
   if (!navigated) {
     throw new Error(`Couldn't navigate to topic "${topic.name}".`);
   }
+  // robustClick's own internal verify already gives some tolerance, but a
+  // slow SPA navigation can still take longer than that to actually swap
+  // the iframe content — poll for the same condition with a longer budget
+  // instead of assuming it's already settled. No fixed "settle" delay after
+  // this: walkTopicSections does its own dynamic wait for .js-heading to
+  // actually render before doing anything else.
   await waitFor(() => iframeShowsTopic(topic.number), 8000);
 }
 
@@ -1757,6 +1834,25 @@ function getSectionContainerForHeading(heading) {
     compWalk = compWalk.parentNode;
   }
 
+  // Netacad uses multiple different markup styles for course content across
+  // courses, confirmed live on two different templates:
+  //   1. Flat: the heading and its content are direct siblings under one
+  //      shared container (heading.parentNode already has many children).
+  //   2. Deeply componentized: the heading lives alone inside a tiny
+  //      per-item ShadowRoot (e.g. a <heading-view> custom element).
+  //      Climbing to that shadow host's parent lands on a decoy: a 2-item
+  //      [<heading-view>, title-echo-div] wrapper that's just the visible
+  //      title chrome (an a11y label + a decorative "<hr>Title<hr>" render),
+  //      NOT real content — confirmed by dumping its innerHTML live. The
+  //      REAL per-item content (e.g. a <base-view>'s block__container
+  //      sibling) is several more single-child levels and one more shadow
+  //      crossing further up.
+  // To tell a real content sibling apart from a title-echo one without
+  // hardcoding Netacad's specific wrapper class names, compare text: an
+  // echo's shadow-aware text is empty or just repeats the heading's own
+  // title; real content's is longer/different. Keep climbing through
+  // shadow boundaries and single/echo-only-child levels until a level has a
+  // sibling with genuinely different content.
   const headingText = getHeadingText(heading);
   function isHeadingEcho(el) {
     const text = normalizeHeadingText(shadowAwareText(el));
@@ -1816,6 +1912,12 @@ function isGradedQuizSection(sectionName, sectionElements) {
       (b.textContent || (b.getAttribute && b.getAttribute('aria-label')) || '').trim()
     )
   );
+  // Err heavily toward detecting a quiz: requiring the "Skip question" nav
+  // control (which may render outside this section's narrow sibling range,
+  // or not at all in some layouts) is not sufficient on its own — also treat
+  // any section whose heading name looks graded (quiz/exam/checkpoint/
+  // assessment) plus an mcq-view as graded. Never touching a graded quiz is
+  // the single hard non-goal of the module walker.
   const nameLooksGraded = isGradedSectionName(sectionName);
   return hasMcq && (hasQuizNav || nameLooksGraded);
 }
@@ -1833,6 +1935,10 @@ function getRevealButtonsInSection(sectionElements) {
     ) {
       return false;
     }
+    // Require a positive disclosure signal (expand/collapse ARIA state)
+    // instead of treating any non-Submit button as a reveal widget — a PDF
+    // download link, external-resource button, or transcript toggle should
+    // NOT get escalated to a real trusted click.
     return (
       b.hasAttribute('aria-expanded') ||
       b.hasAttribute('aria-controls') ||
@@ -1981,6 +2087,12 @@ function classifySection(sectionName, sectionElements) {
   if (isLabOrPracticeName(sectionName)) {
     return 'unknown'; // Labs/Practices open external tools — out of scope.
   }
+  // <check-view> is an interactive code-writing/checking exercise (confirmed
+  // live: a "SECTION QUIZ" heading whose content was actually a Python code
+  // editor with "Check" buttons, not an MCQ) — solving it means writing
+  // real code, well outside what this walker can do. Recognize it
+  // explicitly so it's skipped immediately instead of wasting a full
+  // reading-pause + completion-wait cycle before falling back to "unknown".
   if (findInShadowDOMMulti('check-view', sectionElements).length > 0) {
     return 'unknown';
   }
@@ -2061,8 +2173,13 @@ async function smoothScrollIntoView(target, block = 'end') {
 }
 
 async function handleClickToRevealSection(sectionElements) {
+  // Keep this filter identical to classifySection's — both must agree on
+  // what counts as a disclosure widget.
   const revealButtons = getRevealButtonsInSection(sectionElements);
   for (const btn of revealButtons) {
+    // No extra fixed delay after this — robustClick's own verify already
+    // confirms the disclosure actually opened (aria-expanded/is-open) before
+    // returning, so there's nothing left to wait for here.
     await robustClick(
       btn,
       () =>
@@ -2074,69 +2191,6 @@ async function handleClickToRevealSection(sectionElements) {
     );
   }
   return true;
-}
-
-async function handleVideoSection(sectionElements, headingEl = null) {
-  const scrollTarget = sectionElements[sectionElements.length - 1] || sectionElements[0];
-  await smoothScrollIntoView(scrollTarget);
-
-  let videos = findInShadowDOMMulti('video', sectionElements);
-  if (videos.length === 0) {
-    const playBtn = findInShadowDOMMulti('button', sectionElements).find((b) => {
-      const label = (b.textContent || (b.getAttribute && b.getAttribute('aria-label')) || '').trim();
-      return (
-        /play|reproduzir/i.test(label) ||
-        b.classList.contains('mejs__overlay-button') ||
-        b.classList.contains('vjs-big-play-button') ||
-        b.classList.contains('media__play-btn')
-      );
-    });
-    if (playBtn) {
-      await robustClick(playBtn);
-      await waitFor(() => findInShadowDOMMulti('video', sectionElements).length > 0, 2000, 100);
-      videos = findInShadowDOMMulti('video', sectionElements);
-    }
-  }
-
-  let seekedAny = false;
-  for (const video of videos) {
-    video.muted = true;
-    try {
-      const playPromise = video.play && video.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        await playPromise.catch(() => {});
-      }
-    } catch {
-      // Ignore autoplay restriction errors.
-    }
-
-    await waitFor(() => Number.isFinite(video.duration) && video.duration > 0, 2500, 100);
-    if (Number.isFinite(video.duration) && video.duration > 0) {
-      video.currentTime = Math.max(0, video.duration - 0.25);
-      if (typeof video.dispatchEvent === 'function' && typeof Event === 'function') {
-        video.dispatchEvent(new Event('timeupdate'));
-        video.dispatchEvent(new Event('ended'));
-      }
-      seekedAny = true;
-    }
-  }
-
-  const transcriptBtn = findInShadowDOMMulti('button', sectionElements).find((b) =>
-    /exibir\s+transcri[çc][ãa]o|show\s+transcript/i.test((b.textContent || '').trim())
-  );
-  if (!seekedAny && transcriptBtn) {
-    await robustClick(transcriptBtn);
-  } else if (seekedAny && transcriptBtn) {
-    await new Promise((r) => setTimeout(r, 800));
-    const stillIncomplete =
-      (headingEl && headingEl.classList.contains('is-incomplete')) ||
-      findInShadowDOMMulti('.js-heading.is-incomplete', sectionElements).length > 0;
-    if (stillIncomplete) {
-      await robustClick(transcriptBtn);
-    }
-  }
-
-  return seekedAny || !!transcriptBtn || videos.length > 0;
 }
 
 async function handleResourceSection(sectionElements) {
@@ -2406,10 +2460,11 @@ function getSelfCheckQuestionText(containers) {
   return bodyEl ? (bodyEl.textContent || '').trim() : '';
 }
 
-// Formative/embedded self-checks (radio/checkbox groups) — solved 100% locally
-// with zero AI API tokens. Selects the required number of answers, submits, and
-// if marked wrong uses "Mostrar resposta" + "Redefinir" (or Reset retry for
-// single-choice radios) to mark the correct answer and complete the section.
+// Formative/embedded self-checks (radio/checkbox groups). Per the design
+// spec's explicit decision, any attempted answer is enough — these are
+// ungraded and only need to be attempted to complete the section.
+// Here we also attempt locally with zero AI API tokens, and if feedback
+// reveals "Mostrar resposta" + "Redefinir", recover the correct answer.
 async function handleSelfCheckSection(sectionElements) {
   const mcqViews = findInShadowDOMMulti('mcq-view', sectionElements);
   const scopes = mcqViews.length > 0 ? mcqViews.map((m) => [m]) : [sectionElements];
@@ -2604,8 +2659,18 @@ function stopModuleWalk() {
   moduleWalkState.stopRequested = true;
 }
 
-async function walkTopicSections() {
+async function walkTopicSections(options = {}) {
   const skipped = [];
+  let clickResources = options.clickResources;
+  if (clickResources === undefined) {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync) {
+      const { walkClickResources = false } = await chrome.storage.sync.get({ walkClickResources: false });
+      clickResources = Boolean(walkClickResources);
+    } else {
+      clickResources = false;
+    }
+  }
+
   const iframe = getContentIframe();
   if (!iframe) {
     throw new Error("Couldn't find the course content iframe.");
@@ -2645,10 +2710,28 @@ async function walkTopicSections() {
 
     const kind = classifySection(sectionName, section);
 
-    let handled = false;
+    // Videos are skipped outright rather than played at 4x and waited on —
+    // confirmed live this was the walker's main slowdown/hang: real lecture
+    // videos can run several minutes even at 4x, and the "ended" event some
+    // Netacad video players fire is unreliable, leaving handleVideoSection
+    // sitting on its full timeout with the outer loop (and the page's own
+    // scroll) stalled behind it. No completion tracking is lost that
+    // wouldn't already need a fixed play-through anyway — it's just
+    // surfaced as "needs manual review" immediately instead.
     if (kind === 'video') {
-      handled = await handleVideoSection(section, nextIncomplete);
-    } else if (kind === 'selfCheck') {
+      skipped.push(`${sectionName} (video — skipped)`);
+      nextIncomplete.dataset.aiWalkerSkipped = 'true';
+      continue;
+    }
+
+    if (kind === 'resource' && !clickResources) {
+      skipped.push(`${sectionName} (resource — skipped)`);
+      nextIncomplete.dataset.aiWalkerSkipped = 'true';
+      continue;
+    }
+
+    let handled = false;
+    if (kind === 'selfCheck') {
       handled = await handleSelfCheckSection(section);
     } else if (kind === 'matching') {
       handled = await handleMatchingSection(section);
@@ -2715,6 +2798,11 @@ async function startModuleWalk() {
       return;
     }
 
+    const { walkClickResources = false } =
+      typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync
+        ? await chrome.storage.sync.get({ walkClickResources: false })
+        : { walkClickResources: false };
+
     for (let i = 0; i < topics.length; i++) {
       const topic = topics[i];
       if (moduleWalkState.stopRequested) {
@@ -2725,7 +2813,7 @@ async function startModuleWalk() {
       updateOverlay(`Auto-Complete Module — ${topic.name} (${processedCount + 1}/${topics.length})`);
       await openTopic(topic);
 
-      const result = await walkTopicSections();
+      const result = await walkTopicSections({ clickResources: Boolean(walkClickResources) });
       if (result.notLoaded) {
         // Content never loaded for this topic (iframe still loading, or a
         // topic that renders no headings) — flag it for manual review

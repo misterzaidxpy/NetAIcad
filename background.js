@@ -340,7 +340,13 @@ async function handleRobustClickCdp(tabId, x, y) {
   }
 }
 
+const HANDLED_RUNTIME_ACTIONS = new Set(['getAnswer', 'robustClickCdp', 'refocusOriginTab']);
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (!request || !HANDLED_RUNTIME_ACTIONS.has(request.action)) {
+    return false;
+  }
+
   (async () => {
     try {
       if (request.action === 'getAnswer') {
@@ -541,7 +547,7 @@ async function requestGeminiModel(model, requestBody, apiKey) {
       continue;
     }
 
-    const data = await response.json();
+    const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       console.error('Gemini API error response:', data);
       const apiErr = new Error(`Gemini API error (${model}): ${data.error?.message || response.statusText}`);
@@ -582,7 +588,7 @@ async function callGeminiApi(prompt, systemInstruction, apiKey, model = DEFAULT_
       break;
     } catch (err) {
       lastErr = err;
-      if (err && (err.status === 503 || err.status === 504)) {
+      if (err && (err.status === 404 || err.status === 503 || err.status === 504)) {
         console.warn(`Gemini model ${candidateModel} unavailable (${err.status}), trying fallback...`);
         continue;
       }

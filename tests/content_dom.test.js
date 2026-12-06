@@ -608,28 +608,71 @@ test('classifySection detects Packet Tracer download resource sections as "resou
   assert.equal(ctx.getResourceTriggersInSection(section).length, 2);
 });
 
-test('handleVideoSection mutes, seeks to end, and dispatches timeupdate and ended events', async () => {
-  const dispatched = [];
+test('classifySection classifies <media-view>/<video> as "video" and walkTopicSections skips video sections', async () => {
   const videoEl = makeElement({ tagName: 'VIDEO' });
-  videoEl.duration = 120;
-  videoEl.currentTime = 0;
-  videoEl.muted = false;
-  videoEl.play = () => Promise.resolve();
-  videoEl.dispatchEvent = (evt) => {
-    dispatched.push(evt.type);
-    return true;
+  videoEl.play = () => {
+    throw new Error('video.play should not be called when skipping video sections');
   };
-
+  const jsHeading = makeElement({
+    tagName: 'DIV',
+    className: 'js-heading is-incomplete',
+    textContent: '1.2.3 Vídeo - Demonstração',
+  });
   const mediaContainer = makeElement({ tagName: 'MEDIA-VIEW', children: [videoEl] });
-  const topDoc = makeDoc({ bodyChildren: [mediaContainer] });
+  const block = makeElement({ tagName: 'DIV', className: 'block', children: [jsHeading, mediaContainer] });
+  const iframeDoc = makeDoc({ bodyChildren: [block] });
+  const courseIframe = makeElement({
+    tagName: 'IFRAME',
+    attrs: { title: 'Course content', src: '/authoring-resources/index.html' },
+  });
+  courseIframe.contentDocument = iframeDoc;
+
+  const topDoc = makeDoc({ bodyChildren: [courseIframe] });
   const ctx = loadContentContext({ topDoc });
 
-  const handled = await ctx.handleVideoSection([mediaContainer]);
-  assert.equal(handled, true);
-  assert.equal(videoEl.muted, true);
-  assert.equal(videoEl.currentTime, 119.75);
-  assert.equal(dispatched.includes('timeupdate'), true);
-  assert.equal(dispatched.includes('ended'), true);
+  assert.equal(ctx.classifySection('1.2.3 Vídeo - Demonstração', [jsHeading, mediaContainer]), 'video');
+  const result = await ctx.walkTopicSections();
+  assert.deepEqual([...result.skipped], ['1.2.3 Vídeo - Demonstração (video — skipped)']);
+  assert.equal(jsHeading.dataset.aiWalkerSkipped, 'true');
+});
+
+test('walkTopicSections skips resource sections by default and clicks only when opt-in is enabled', async () => {
+  function buildResourceHarness() {
+    let linkClicks = 0;
+    const jsHeading = makeElement({
+      tagName: 'DIV',
+      className: 'js-heading is-incomplete',
+      textContent: '36.3.3 Packet Tracer - Troubleshooting',
+    });
+    const pkaLink = makeElement({
+      tagName: 'A',
+      attrs: { href: '/assets/lab.pka', download: '' },
+      textContent: 'Download PKA',
+    });
+    pkaLink.click = () => {
+      linkClicks++;
+      jsHeading.classList.remove('is-incomplete');
+    };
+    const block = makeElement({ tagName: 'DIV', className: 'block', children: [jsHeading, pkaLink] });
+    const iframeDoc = makeDoc({ bodyChildren: [block] });
+    const courseIframe = makeElement({
+      tagName: 'IFRAME',
+      attrs: { title: 'Course content', src: '/authoring-resources/index.html' },
+    });
+    courseIframe.contentDocument = iframeDoc;
+    const topDoc = makeDoc({ bodyChildren: [courseIframe] });
+    return { ctx: loadContentContext({ topDoc }), getClicks: () => linkClicks };
+  }
+
+  const defaultRun = buildResourceHarness();
+  const skippedResult = await defaultRun.ctx.walkTopicSections();
+  assert.equal(defaultRun.getClicks(), 0);
+  assert.deepEqual([...skippedResult.skipped], ['36.3.3 Packet Tracer - Troubleshooting (resource — skipped)']);
+
+  const optInRun = buildResourceHarness();
+  const optedInResult = await optInRun.ctx.walkTopicSections({ clickResources: true });
+  assert.equal(optInRun.getClicks(), 1);
+  assert.deepEqual([...optedInResult.skipped], []);
 });
 
 test('isOnQuizSubmissionScreen detects "Enviar minha avaliação" and blocks hidden mcq-view extraction', () => {

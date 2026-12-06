@@ -6,9 +6,9 @@
 
 - 🤖 **Three ways to solve a quiz**:
   - **OpenAI GPT-4o Mini** — via your own API key
-  - **Google Gemini (`gemini-3.5-flash-lite` / `gemini-3.8-flash`)** — via your own Google AI Studio API key (Free Tier supported, model selectable in popup, with automatic fallback on 503 high demand)
+  - **Google Gemini (`gemini-3.5-flash-lite` / `gemini-3.8-flash`)** — via your own Google AI Studio API key (Free Tier supported, model selectable in popup, with automatic fallback on HTTP 404/503/504)
   - **🌐 Web AI (ChatGPT)** — no API key at all. Drives the real `chatgpt.com` web UI in a tab for you and **auto-solves the entire quiz end-to-end** (every question, submitted automatically, no manual clicking per question)
-- 🔄 **Full-quiz auto-solve for API providers too** — enabled by default for GPT and Gemini (toggleable in the popup); click the button once to solve every remaining question, or click again to stop
+- 🔄 **Full-quiz auto-solve for API providers too** — optional for GPT and Gemini (off by default — enable in the popup); click the button once to solve every remaining question, or click again to stop
 - 🌍 **Multilingual & Light/Shadow DOM Netacad support** — works across English, Portuguese (PT-BR), and Spanish Netacad courses, including both Light DOM and Shadow DOM Adapt/sgpulse components
 - 🧩 **Matching questions supported** — the "match each item to its option" question type is fully supported by every provider above, not just plain multiple-choice
 - ✅ **Multiple-answer support** — works with checkbox questions (choose two, choose three, etc.)
@@ -55,7 +55,7 @@
 **Google Gemini** (⭐ FREE tier available)
 - Sign up at [Google AI Studio](https://aistudio.google.com/apikey)
 - Get your free API key
-- Select `Gemini 3.5 Flash-Lite` (recommended Free Tier default) or `Gemini 3.8 Flash` in the extension popup (automatic fallback on HTTP 503 high demand)
+- Select `Gemini 3.5 Flash-Lite` (recommended Free Tier default) or `Gemini 3.8 Flash` in the extension popup (automatic fallback on HTTP 404/503/504)
 
 Then, in the extension popup:
 

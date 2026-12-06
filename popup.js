@@ -6,6 +6,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const geminiApiKeyInput = document.getElementById('geminiApiKey');
   const geminiModelSelect = document.getElementById('geminiModel');
   const autoSolveApiCheckbox = document.getElementById('autoSolveApi');
+  const walkClickResourcesCheckbox = document.getElementById('walkClickResources');
   const saveBtn = document.getElementById('saveBtn');
   const statusDiv = document.getElementById('status');
   const testOpenAiBtn = document.getElementById('testOpenAi');
@@ -19,6 +20,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     'geminiApiKey',
     'geminiModel',
     'autoSolveApi',
+    'walkClickResources',
   ]);
 
   if (settings.openAiApiKey) {
@@ -36,7 +38,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     geminiModelSelect.value = DEFAULT_GEMINI_MODEL;
   }
 
-  autoSolveApiCheckbox.checked = settings.autoSolveApi !== undefined ? Boolean(settings.autoSolveApi) : true;
+  autoSolveApiCheckbox.checked = Boolean(settings.autoSolveApi);
+  walkClickResourcesCheckbox.checked = Boolean(settings.walkClickResources);
 
   // Save settings
   saveBtn.addEventListener('click', async () => {
@@ -44,6 +47,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const geminiApiKey = geminiApiKeyInput.value.trim();
     const geminiModel = geminiModelSelect.value || DEFAULT_GEMINI_MODEL;
     const autoSolveApi = autoSolveApiCheckbox.checked;
+    const walkClickResources = walkClickResourcesCheckbox.checked;
 
     try {
       await chrome.storage.sync.set({
@@ -51,6 +55,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         geminiApiKey,
         geminiModel,
         autoSolveApi,
+        walkClickResources,
       });
 
       showStatus('Settings saved successfully!', 'success');
