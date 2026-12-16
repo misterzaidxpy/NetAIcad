@@ -31,6 +31,10 @@ const max_tokens = 2048;
 const presence_penalty = 0;
 const frequency_penalty = 0;
 
+// ChatGPT Web gets up to 90s to finish its reply. Netacad has no per-question
+// timer, and slower replies (long questions, busy servers) need more than 45s.
+const CHATGPT_WEB_REPLY_TIMEOUT_MS = 90000;
+
 const WEB_AI_SITES = {
   'chatgpt-web': {
     url: 'https://chatgpt.com/',
@@ -84,10 +88,16 @@ async function ensureWebAiTab(modelType, windowId) {
   // any in-memory map and silently spawn a fresh tab — and a fresh
   // conversation — on every single click. Querying live tabs works
   // correctly regardless of whether the worker was just restarted.
+  //
+  // Only a tab in the course's own window counts. Confirmed live: reusing a
+  // chatgpt.com tab from another window (possibly minimised) meant bringing
+  // it to the front didn't make it visible, Chrome throttled its timers, and
+  // every reply timed out even though ChatGPT had answered.
   const urlPattern = new URL(config.url).origin + '/*';
   const existingTabs = await chrome.tabs.query({ url: urlPattern });
-  if (existingTabs.length > 0) {
-    return existingTabs[0].id;
+  const sameWindow = existingTabs.find((t) => windowId === undefined || t.windowId === windowId);
+  if (sameWindow) {
+    return sameWindow.id;
   }
 
   // Open as a normal tab in the same browser window as the quiz — not a
@@ -105,7 +115,7 @@ async function ensureWebAiTab(modelType, windowId) {
   return tab.id;
 }
 
-async function chatgptWebAutomationInPage(prompt) {
+async function chatgptWebAutomationInPage(prompt, replyTimeoutMs = 45000) {
   function query(selectors) {
     for (const sel of selectors) {
       const el = document.querySelector(sel);
@@ -122,7 +132,7 @@ async function chatgptWebAutomationInPage(prompt) {
   let input = null;
   const inputDeadline = Date.now() + 15000;
   while (Date.now() < inputDeadline) {
-    input = query(['#prompt-textarea', '[contenteditable="true"][id*="prompt"]', 'div[contenteditable="true"]']);
+    input = query(['#prompt-textarea', '.ProseMirror[contenteditable="true"]', '[contenteditable="true"][id*="prompt"]', 'div[contenteditable="true"]']);
     if (input) break;
     await new Promise((r) => setTimeout(r, 500));
   }
@@ -145,6 +155,69 @@ async function chatgptWebAutomationInPage(prompt) {
     typedOk = typedText.length >= expectedText.length * 0.9;
   }
 
+  // Reply turns on chatgpt.com, newest markup first. Seen live on
+  // 2026-12-16: data-chatgpt-assistant-response, with a key ending
+  // ":1:assistant"; older pages used data-message-author-role. Each turn has a stable key,
+  // which is how the new reply is told apart from the previous one (the page
+  // only keeps the latest few turns, so counting replies stops working in a
+  // long chat).
+  function lastReply() {
+    for (const sel of [
+      '[data-chatgpt-assistant-response]',
+      '[data-content-search-unit-key$=":assistant"]',
+      '[data-message-author-role="assistant"]',
+    ]) {
+      const replies = document.querySelectorAll(sel);
+      if (replies.length) return replies[replies.length - 1];
+    }
+    return null;
+  }
+
+  function turnKey(turn) {
+    if (!turn) return '';
+    for (const attr of ['data-content-search-unit-key', 'data-chatgpt-search-unit-key', 'data-message-id']) {
+      const value = turn.getAttribute(attr);
+      if (value) return value;
+    }
+    return '';
+  }
+
+  // Reply text without the hidden "ChatGPT said:" screen-reader label
+  function replyText(reply) {
+    const clone = reply.cloneNode(true);
+    clone.querySelectorAll('.sr-only, button, time').forEach((el) => el.remove());
+    return clone.textContent.trim();
+  }
+
+  function isReplying() {
+    return !!query(['button[aria-label="Stop"]', '[data-testid="stop-button"]', 'button[aria-label="Stop generating"]', 'button[aria-label="Stop streaming"]']);
+  }
+
+  // In a long chat chatgpt.com only keeps the messages near the scroll
+  // position in the page. Confirmed live (quiz question 9): the view had
+  // stopped following the conversation, so the new reply was never added to
+  // the page and the wait timed out although ChatGPT had answered. Bring the
+  // view to the bottom before every read.
+  function scrollToLatest() {
+    const button = query(['button[aria-label="Scroll to bottom"]', '[data-testid="scroll-to-bottom"]']);
+    if (button) {
+      button.click();
+      return;
+    }
+    const turns = document.querySelectorAll('[data-content-search-unit-key], [data-message-author-role]');
+    const last = turns.length ? turns[turns.length - 1] : null;
+    if (last && typeof last.scrollIntoView === 'function') last.scrollIntoView({ block: 'end' });
+  }
+
+  // Remember the last reply before sending so it is never mistaken for the
+  // new one. The scrolled-to messages are added a moment after the scroll,
+  // so wait for them first: otherwise the previous question's reply could
+  // show up later and be taken for this question's answer.
+  scrollToLatest();
+  await new Promise((r) => setTimeout(r, 600));
+  const replyBefore = lastReply();
+  const keyBefore = turnKey(replyBefore);
+
   const sendBtn = query(['[data-testid="send-button"]', 'button[aria-label="Send prompt"]', 'button[aria-label="Send"]']);
   if (sendBtn) {
     sendBtn.click();
@@ -153,19 +226,18 @@ async function chatgptWebAutomationInPage(prompt) {
   }
   await new Promise((r) => setTimeout(r, 1500));
 
-  const deadline = Date.now() + 45000;
+  const deadline = Date.now() + replyTimeoutMs;
   let lastText = '';
   let stableCount = 0;
 
   while (Date.now() < deadline) {
-    const stopBtn = query(['[data-testid="stop-button"]', 'button[aria-label="Stop generating"]', 'button[aria-label="Stop streaming"]']);
-    const messages = document.querySelectorAll('[data-message-author-role="assistant"]');
-    const fallback1 = document.querySelectorAll('.markdown.prose');
-    const fallback2 = document.querySelectorAll('.agent-turn');
-    const list = messages.length ? messages : (fallback1.length ? fallback1 : fallback2);
-    const currentText = list.length ? list[list.length - 1].textContent.trim() : '';
+    scrollToLatest();
+    const reply = lastReply();
+    const key = turnKey(reply);
+    const isNew = reply && (key ? key !== keyBefore : reply !== replyBefore);
+    const currentText = isNew ? replyText(reply) : '';
 
-    if (!stopBtn && currentText && currentText === lastText) {
+    if (!isReplying() && currentText && currentText === lastText) {
       stableCount++;
       if (stableCount >= 2) {
         return { success: true, text: currentText };
@@ -177,6 +249,9 @@ async function chatgptWebAutomationInPage(prompt) {
     await new Promise((r) => setTimeout(r, 1000));
   }
 
+  if (isReplying()) {
+    return { success: false, error: 'timeout-still-replying' };
+  }
   return lastText ? { success: true, text: lastText } : { success: false, error: 'timeout-no-response' };
 }
 
@@ -282,7 +357,7 @@ async function askWebAi(modelType, prompt, windowId, originTabId) {
       target: { tabId },
       world: 'MAIN',
       func,
-      args: [prompt],
+      args: modelType === 'chatgpt-web' ? [prompt, CHATGPT_WEB_REPLY_TIMEOUT_MS] : [prompt],
     });
   } catch (e) {
     throw new Error(`Lost connection to the ${config.siteName} tab (it may have been closed or navigated away). Please try again.`);
@@ -302,6 +377,9 @@ async function askWebAi(modelType, prompt, windowId, originTabId) {
     const reason = result ? result.error : 'unknown-error';
     if (reason === 'not-logged-in-or-selector-changed') {
       throw new Error(`Could not find the ${config.siteName} chat input. Please make sure you're logged in to ${config.siteName} in the Web AI window that just opened, then click the button again.`);
+    }
+    if (reason === 'timeout-still-replying') {
+      throw new Error(`${config.siteName} was still replying when its time ran out. Please try again.`);
     }
     if (reason === 'timeout-no-response') {
       throw new Error(`Timed out waiting for a response from ${config.siteName}. Please try again.`);
@@ -340,7 +418,70 @@ async function handleRobustClickCdp(tabId, x, y) {
   }
 }
 
-const HANDLED_RUNTIME_ACTIONS = new Set(['getAnswer', 'robustClickCdp', 'refocusOriginTab']);
+const HANDLED_RUNTIME_ACTIONS = new Set(['getAnswer', 'robustClickCdp', 'refocusOriginTab', 'walkGuard']);
+
+// Course tabs running a module walk. Tabs they open meanwhile (reference
+// links, lab pages opened by page scripts) are closed right away and focus
+// goes back to the course. Kept in session storage too, because the service
+// worker can be stopped between events during a long walk. The extension's
+// own ChatGPT/Gemini Web tabs are opened from here with no opener, so they
+// are never affected.
+const guardedWalkTabs = new Set();
+const guardedWalkWindows = new Map(); // course tab id -> its window id
+
+async function loadGuardedWalkTabs() {
+  if (!chrome.storage || !chrome.storage.session) return;
+  try {
+    const { walkGuardTabs = [], walkGuardWindows = {} } = await chrome.storage.session.get(['walkGuardTabs', 'walkGuardWindows']);
+    walkGuardTabs.forEach((id) => guardedWalkTabs.add(id));
+    Object.entries(walkGuardWindows).forEach(([tabId, windowId]) => guardedWalkWindows.set(Number(tabId), windowId));
+  } catch {
+    // Session storage unavailable; the in-memory set still works.
+  }
+}
+
+async function saveGuardedWalkTabs() {
+  if (!chrome.storage || !chrome.storage.session) return;
+  try {
+    await chrome.storage.session.set({
+      walkGuardTabs: [...guardedWalkTabs],
+      walkGuardWindows: Object.fromEntries(guardedWalkWindows),
+    });
+  } catch {
+    // Ignore; in-memory set is still current.
+  }
+}
+
+if (chrome.tabs.onCreated) {
+  // Links with target="_blank" open without an opener (confirmed live:
+  // nmap.org and GitHub tabs from Ethical Hacker 3.2.2 had none), so a new
+  // web page tab in the walking tab's window is closed as well. New-tab
+  // pages, Netacad itself and the ChatGPT/Gemini Web tabs are left alone.
+  const keepUrl = (url) =>
+    !/^https?:/i.test(url) || /^https?:\/\/([^/]+\.)?(netacad\.com|chatgpt\.com|gemini\.google\.com)(\/|$)/i.test(url);
+
+  chrome.tabs.onCreated.addListener(async (tab) => {
+    if (!tab) return;
+    if (guardedWalkTabs.size === 0) await loadGuardedWalkTabs();
+    if (guardedWalkTabs.size === 0) return;
+
+    let courseTabId = null;
+    if (tab.openerTabId && guardedWalkTabs.has(tab.openerTabId)) {
+      courseTabId = tab.openerTabId;
+    } else if (!tab.openerTabId && !keepUrl(tab.pendingUrl || tab.url || '')) {
+      for (const [tabId, windowId] of guardedWalkWindows) {
+        if (windowId === tab.windowId && guardedWalkTabs.has(tabId)) courseTabId = tabId;
+      }
+    }
+    if (courseTabId === null) return;
+    try {
+      await chrome.tabs.remove(tab.id);
+      await chrome.tabs.update(courseTabId, { active: true });
+    } catch {
+      // Tab already closed.
+    }
+  });
+}
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (!request || !HANDLED_RUNTIME_ACTIONS.has(request.action)) {
@@ -376,6 +517,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (request.action === 'robustClickCdp') {
         const result = await handleRobustClickCdp(sender.tab.id, request.x, request.y);
         sendResponse(result);
+        return;
+      }
+      if (request.action === 'walkGuard') {
+        const tabId = sender.tab && sender.tab.id;
+        if (tabId) {
+          if (request.on) {
+            guardedWalkTabs.add(tabId);
+            guardedWalkWindows.set(tabId, sender.tab.windowId);
+          } else {
+            guardedWalkTabs.delete(tabId);
+            guardedWalkWindows.delete(tabId);
+          }
+          await saveGuardedWalkTabs();
+        }
+        sendResponse({ success: true });
         return;
       }
       if (request.action === 'refocusOriginTab') {
