@@ -1,123 +1,159 @@
-/* Helper button styling - Base.
-   Compact circular icon buttons (not wide text pills) so the floating
-   toolbar doesn't cover page content. Each button's label lives in its
-   `title` attribute (native browser tooltip on hover) instead of on-button
-   text. */
+/* In-page controls in the CU-BlitZ answer-sheet style: navy-filled keys on
+   the right edge (the icons are white), with an ink "printed" shadow on
+   hover and a mono label tag that slides out with the key's name. The
+   progress overlay is a slip of answer sheet with a navy timing mark.
+   No bundled fonts here: exposing font files to Netacad pages would let the
+   site detect the extension, so system faces stand in. Netacad's own CSS is
+   aggressive, hence the !important on type. */
 .ai-helper-button {
   position: fixed;
-  right: 20px;
+  right: 18px;
   z-index: 10000;
-  width: 44px;
-  height: 44px;
+  width: 42px;
+  height: 42px;
   padding: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: white;
+  color: #f5f8fb;
+  background: #0b4f77;
   border: none;
-  border-radius: 50%;
+  border-radius: 3px;
+  box-shadow: 0 2px 6px rgba(29, 39, 51, 0.25);
   cursor: pointer;
-  transition: all 0.2s ease;
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.25);
   font-size: 18px; /* sizes the plain-emoji loading/success states */
   line-height: 1;
+  transition: transform 120ms ease, box-shadow 120ms ease;
 }
 
-/* GPT Button (Blue) */
-.ai-helper-button-gpt {
-  top: 80px;
-  background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%);
+.ai-helper-button:hover {
+  box-shadow: 0 3px 0 #1060a5, 0 2px 6px rgba(29, 39, 51, 0.25);
+  transform: translateY(-1px);
 }
 
-.ai-helper-button-gpt:hover {
-  transform: translateY(-2px) scale(1.05);
-  box-shadow: 0 6px 16px rgba(59, 130, 246, 0.6);
-  background: linear-gradient(135deg, #60a5fa 0%, #3b82f6 100%);
+.ai-helper-button:active {
+  box-shadow: none;
+  transform: translateY(1px);
 }
 
-/* Gemini Button (Purple) */
-.ai-helper-button-gemini {
-  top: 132px;
-  background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%);
+.ai-helper-button:focus-visible {
+  outline: 2px solid #1060a5;
+  outline-offset: 3px;
 }
 
-.ai-helper-button-gemini:hover {
-  transform: translateY(-2px) scale(1.05);
-  box-shadow: 0 6px 16px rgba(139, 92, 246, 0.6);
-  background: linear-gradient(135deg, #a78bfa 0%, #8b5cf6 100%);
+/* Name tag that slides out to the left on hover or keyboard focus */
+.ai-helper-button::after {
+  content: attr(title);
+  position: absolute;
+  right: calc(100% + 8px);
+  top: 50%;
+  padding: 5px 8px;
+  white-space: nowrap;
+  background: #f5f8fb;
+  color: #1060a5;
+  border: 1.5px solid #1060a5;
+  border-radius: 3px;
+  font: 500 11px/1.2 "IBM Plex Mono", Consolas, "Cascadia Mono", monospace !important;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(6px, -50%);
+  transition: opacity 120ms ease, transform 120ms ease;
 }
 
-/* Web AI Button (Green) */
-.ai-helper-button-webai {
-  top: 184px;
-  background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+.ai-helper-button:hover::after,
+.ai-helper-button:focus-visible::after {
+  opacity: 1;
+  transform: translate(0, -50%);
 }
 
-.ai-helper-button-webai:hover {
-  transform: translateY(-2px) scale(1.05);
-  box-shadow: 0 6px 16px rgba(16, 185, 129, 0.6);
-  background: linear-gradient(135deg, #34d399 0%, #10b981 100%);
+.ai-helper-button-gpt { top: 80px; }
+.ai-helper-button-gemini { top: 130px; }
+.ai-helper-button-webai { top: 180px; }
+.ai-helper-button-walker { top: 230px; }
+
+.ai-helper-button:disabled {
+  background: #5d6b7a !important;
+  box-shadow: none !important;
+  cursor: progress;
+  opacity: 0.8;
+  transform: none !important;
 }
 
-/* Module Walker Button (Amber) */
-.ai-helper-button-walker {
-  top: 236px;
-  background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
-}
-
-.ai-helper-button-walker:hover {
-  transform: translateY(-2px) scale(1.05);
-  box-shadow: 0 6px 16px rgba(245, 158, 11, 0.6);
-  background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%);
-}
-
-/* Module Walker Progress Overlay */
+/* Module walker / quiz auto-solve progress overlay: a slip of answer sheet */
 .ai-walker-overlay {
   position: fixed;
-  left: 20px;
-  bottom: 20px;
+  left: 18px;
+  bottom: 18px;
   z-index: 10001;
-  background: #1f2937;
-  color: white;
-  padding: 12px 16px;
-  border-radius: 8px;
-  font-size: 13px !important;
-  font-family: Arial, Helvetica, sans-serif !important;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
-  max-width: 360px;
+  max-width: 400px;
+  padding: 12px 12px 12px 34px;
+  background: #f5f8fb;
+  color: #1d2733;
+  border: 1.5px solid #1060a5;
+  border-radius: 3px;
+  box-shadow: 0 3px 0 #1060a5, 0 8px 20px rgba(29, 39, 51, 0.2);
+  font: 400 13px/1.45 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif !important;
+}
+
+/* Timing mark, like the edge of an answer sheet; it pulses while a run is active */
+.ai-walker-overlay::before {
+  content: '';
+  position: absolute;
+  left: 12px;
+  top: 18px;
+  width: 12px;
+  height: 6px;
+  background: #0b4f77;
+  animation: ai-activity 1.2s ease-in-out infinite;
+}
+
+@keyframes ai-activity {
+  50% { opacity: 0.3; }
 }
 
 .ai-walker-overlay-status {
   flex: 1;
+  max-height: 40vh;
+  overflow-y: auto;
+  word-break: break-word;
 }
 
 .ai-walker-overlay-stop {
-  background: #ef4444;
-  color: white;
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  background: #c23a2b;
+  color: #f5f8fb;
   border: none;
-  border-radius: 6px;
-  padding: 6px 12px;
-  font-size: 12px !important;
-  font-weight: 600 !important;
+  border-radius: 3px;
+  font: 500 11px/1 "IBM Plex Mono", Consolas, "Cascadia Mono", monospace !important;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   cursor: pointer;
 }
 
 .ai-walker-overlay-stop:hover {
-  background: #dc2626;
+  background: #a8301f;
 }
 
-.ai-helper-button:active {
-  transform: translateY(0);
+.ai-walker-overlay-stop:focus-visible {
+  outline: 2px solid #1060a5;
+  outline-offset: 3px;
 }
 
-.ai-helper-button:disabled {
-  background: linear-gradient(135deg, #9ca3af 0%, #6b7280 100%) !important;
-  cursor: not-allowed;
-  opacity: 0.7;
-  transform: none !important;
+@media (prefers-reduced-motion: reduce) {
+  .ai-helper-button,
+  .ai-helper-button::after {
+    transition: none;
+  }
+  .ai-walker-overlay::before {
+    animation: none;
+  }
 }
 
 /* Correct answer highlight */
@@ -179,21 +215,10 @@
     height: 40px;
   }
 
-  .ai-helper-button-gpt {
-    top: 70px;
-  }
-
-  .ai-helper-button-gemini {
-    top: 118px;
-  }
-
-  .ai-helper-button-webai {
-    top: 166px;
-  }
-
-  .ai-helper-button-walker {
-    top: 214px;
-  }
+  .ai-helper-button-gpt { top: 70px; }
+  .ai-helper-button-gemini { top: 118px; }
+  .ai-helper-button-webai { top: 166px; }
+  .ai-helper-button-walker { top: 214px; }
 
   .ai-walker-overlay {
     left: 10px;

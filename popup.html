@@ -1,258 +1,448 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="UTF-8" />
   <title>netAIcad</title>
   <style>
-    * {
-      box-sizing: border-box;
+    @font-face {
+      font-family: "Archivo Narrow";
+      src: url("fonts/archivo-narrow-700.woff2") format("woff2");
+      font-weight: 700;
     }
+    @font-face {
+      font-family: "Archivo";
+      src: url("fonts/archivo-400.woff2") format("woff2");
+      font-weight: 400;
+    }
+    @font-face {
+      font-family: "Archivo";
+      src: url("fonts/archivo-600.woff2") format("woff2");
+      font-weight: 600;
+    }
+    @font-face {
+      font-family: "IBM Plex Mono";
+      src: url("fonts/ibm-plex-mono-500.woff2") format("woff2");
+      font-weight: 500;
+    }
+
+    /* Answer sheet tokens, shared with CU-BlitZ: printed blue ink on cool
+       white, filled in with navy. A setting that is on is a bubble shaded in
+       with pencil, like a marked answer. */
+    :root {
+      --sheet: #F5F8FB;
+      --ink: #1060A5;
+      --ink-soft: #E1ECF6;
+      --pencil: #1D2733;
+      --pencil-muted: #5D6B7A;
+      --fill: #0B4F77;
+      --on-fill: #F5F8FB;
+      --alert: #C23A2B;
+      --ok: #1A7F37;
+      --font-display: "Archivo Narrow", "Arial Narrow", sans-serif;
+      --font-body: "Archivo", "Segoe UI", sans-serif;
+      --font-label: "IBM Plex Mono", Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --sheet: #0E1A24;
+        --ink: #5AA9DA;
+        --ink-soft: #16324A;
+        --pencil: #E6EDF3;
+        --pencil-muted: #8FA1B3;
+        --fill: #8CC4E8;
+        --on-fill: #0E1A24;
+        --alert: #F07167;
+        --ok: #5CC98A;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
     body {
-      width: 320px;
       margin: 0;
-      padding: 16px;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      color: #1f2328;
+      width: 340px;
+      background: var(--sheet);
+      color: var(--pencil);
+      font: 400 13px/1.45 var(--font-body);
     }
-    .header {
+
+    .sheet {
+      position: relative;
+      padding: 18px 20px 14px 34px;
+    }
+
+    /* Timing track: one alignment mark beside each row, like the edge of an answer sheet */
+    .marked { position: relative; }
+    .marked::before {
+      content: "";
+      position: absolute;
+      left: -24px;
+      top: 4px;
+      width: 12px;
+      height: 6px;
+      background: var(--fill);
+    }
+
+    /* Header */
+    .head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 3px double var(--ink);
+    }
+    .wordmark {
+      margin: 0;
       display: flex;
       align-items: center;
-      gap: 8px;
-      margin-bottom: 14px;
+      gap: 4px;
+      font: 700 22px/1 var(--font-display);
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
     }
-    .header .logo {
-      font-size: 20px;
-      line-height: 1;
+    .wordmark svg { width: 12px; height: 18px; fill: var(--ink); }
+    .version {
+      font: 500 11px/1 var(--font-label);
+      color: var(--ink);
     }
-    .header h1 {
-      font-size: 15px;
-      font-weight: 600;
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 12px;
+      color: var(--pencil-muted);
+    }
+
+    /* Fields */
+    .field { margin: 16px 0 0; }
+    .label {
+      display: block;
+      margin-bottom: 10px;
+      font: 500 11px/1.6 var(--font-label);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+    .label span { color: var(--pencil-muted); letter-spacing: 0.04em; text-transform: none; }
+
+    select {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1.5px solid var(--ink);
+      border-radius: 3px;
+      background: var(--sheet);
+      color: var(--pencil);
+      font: 400 13px var(--font-body);
+      cursor: pointer;
+    }
+    select:hover { background: var(--ink-soft); }
+    select:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+    .hint {
+      margin: 6px 0 0;
+      font-size: 12px;
+      color: var(--pencil-muted);
+    }
+
+    /* On/off settings: a bubble that gets shaded in when on */
+    .toggle {
+      position: relative;
+      display: grid;
+      grid-template-columns: 24px 1fr;
+      gap: 10px;
+      align-items: start;
+      padding: 6px 0;
+      cursor: pointer;
+    }
+    .toggle + .toggle { border-top: 1px dashed var(--ink-soft); }
+    .toggle input {
+      position: absolute;
+      opacity: 0;
+      width: 24px;
+      height: 24px;
       margin: 0;
+      cursor: pointer;
     }
-    .field {
-      margin-bottom: 14px;
+    .bubble {
+      position: relative;
+      width: 24px;
+      height: 24px;
+      border: 1.5px solid var(--ink);
+      border-radius: 50%;
+      overflow: hidden;
+      transition: background-color 120ms ease;
     }
-    .field label {
+    .toggle:hover .bubble { background: var(--ink-soft); }
+    .toggle input:focus-visible + .bubble {
+      outline: 2px solid var(--ink);
+      outline-offset: 3px;
+    }
+    .scribble {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      fill: none;
+      stroke: var(--fill);
+      stroke-width: 10;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      stroke-dasharray: 300;
+      stroke-dashoffset: 300;
+    }
+    .toggle input:checked + .bubble .scribble {
+      stroke-dashoffset: 0;
+      transition: stroke-dashoffset 420ms cubic-bezier(0.3, 0.7, 0.4, 1);
+    }
+    .toggle-name {
+      display: block;
+      font-weight: 600;
+      font-size: 13px;
+      line-height: 24px;
+    }
+    .toggle-hint {
+      display: block;
+      font-size: 12px;
+      color: var(--pencil-muted);
+    }
+
+    /* API keys: optional, folded away */
+    details.keys summary {
+      list-style: none;
+      cursor: pointer;
+    }
+    details.keys summary::-webkit-details-marker { display: none; }
+    details.keys summary .label { margin-bottom: 0; }
+    details.keys summary .label::after { content: " +"; }
+    details.keys[open] summary .label::after { content: " −"; }
+    details.keys summary:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+    .key-field { margin-top: 12px; }
+    .key-name {
       display: block;
       font-size: 12px;
       font-weight: 600;
-      color: #57606a;
-      margin-bottom: 5px;
     }
     .input-row {
       display: flex;
-      gap: 6px;
+      gap: 8px;
+      align-items: flex-end;
     }
-    .input-row input,
-    .field select {
+    /* Keys are written on a ruled line */
+    .key-input {
       flex: 1;
       min-width: 0;
-      padding: 7px 9px;
-      border: 1px solid #d0d7de;
-      border-radius: 6px;
-      font-size: 13px;
-      background: #ffffff;
-      color: #1f2328;
+      padding: 4px 2px;
+      border: 0;
+      border-bottom: 1px solid var(--ink);
+      background: transparent;
+      color: var(--pencil);
+      font: 500 12px/20px var(--font-label);
+      caret-color: var(--ink);
     }
-    .input-row input {
-      font-family: ui-monospace, Menlo, Consolas, monospace;
-    }
-    .field select {
-      width: 100%;
-    }
-    .input-row input:focus,
-    .field select:focus {
-      outline: none;
-      border-color: #0066cc;
-      box-shadow: 0 0 0 2px rgba(0, 102, 204, 0.15);
-    }
-    .checkbox-row {
-      display: flex;
-      align-items: flex-start;
-      gap: 8px;
-      margin-bottom: 12px;
-      padding: 8px 10px;
-      background: #f6f8fa;
-      border: 1px solid #d0d7de;
-      border-radius: 6px;
-      cursor: pointer;
-    }
-    .checkbox-row input[type="checkbox"] {
-      margin-top: 2px;
-      cursor: pointer;
-    }
-    .checkbox-row .checkbox-label {
-      font-size: 12px;
-      font-weight: 600;
-      color: #1f2328;
-      display: block;
-    }
-    .checkbox-row .checkbox-hint {
-      font-size: 11px;
-      color: #57606a;
-      line-height: 1.35;
-      display: block;
-      margin-top: 2px;
-    }
+    .key-input::placeholder { color: var(--pencil-muted); }
+    .key-input:focus { outline: none; background: var(--ink-soft); }
+    .key-field select { margin-top: 6px; }
     .test-btn {
-      flex-shrink: 0;
-      padding: 7px 12px;
-      font-size: 12px;
-      font-weight: 600;
-      border: 1px solid #d0d7de;
-      border-radius: 6px;
-      background: #f6f8fa;
-      color: #1f2328;
+      flex: none;
+      height: 26px;
+      padding: 0 10px;
+      border: 1.5px solid var(--ink);
+      border-radius: 3px;
+      background: transparent;
+      color: var(--ink);
+      font: 500 11px/1 var(--font-label);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
       cursor: pointer;
     }
-    .test-btn:hover:not(:disabled) {
-      background: #eef1f4;
-    }
-    .test-btn:disabled {
-      cursor: not-allowed;
-      opacity: 0.6;
-    }
+    .test-btn:hover:not(:disabled) { background: var(--ink-soft); }
+    .test-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+    .test-btn:disabled { opacity: 0.6; cursor: progress; }
     .field-footer {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      min-height: 18px;
       margin-top: 4px;
-      min-height: 14px;
-    }
-    .field-footer a {
-      font-size: 11px;
-      color: #0066cc;
-      text-decoration: none;
-    }
-    .field-footer a:hover {
-      text-decoration: underline;
-    }
-    .test-status {
-      font-size: 11px;
-      font-weight: 600;
-      opacity: 0;
-      transition: opacity 0.2s ease;
-    }
-    .test-status.show {
-      opacity: 1;
-    }
-    .test-status.ok {
-      color: #1a7f37;
-    }
-    .test-status.fail {
-      color: #cf222e;
-    }
-    .save-btn {
-      width: 100%;
-      padding: 9px;
-      background: #0066cc;
-      color: white;
-      border: none;
-      border-radius: 6px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      margin-top: 2px;
-    }
-    .save-btn:hover {
-      background: #0052a3;
-    }
-    .status {
-      margin-top: 8px;
-      padding: 8px 10px;
-      border-radius: 6px;
       font-size: 12px;
+    }
+    .field-footer a { color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--ink); }
+    .test-status { font-weight: 600; opacity: 0; transition: opacity 0.2s ease; }
+    .test-status.show { opacity: 1; }
+    .test-status.ok { color: var(--ok); }
+    .test-status.fail { color: var(--alert); }
+
+    /* Action */
+    .actions { margin-top: 18px; }
+    .save {
+      width: 100%;
+      height: 42px;
+      border: 0;
+      border-radius: 3px;
+      background: var(--fill);
+      color: var(--on-fill);
+      font: 600 14px/1 var(--font-body);
+      cursor: pointer;
+      transition: transform 120ms ease, box-shadow 120ms ease;
+    }
+    .save:hover { box-shadow: 0 3px 0 var(--ink); transform: translateY(-1px); }
+    .save:active { box-shadow: none; transform: translateY(1px); }
+    .save:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+
+    .status {
       display: none;
+      gap: 8px;
+      align-items: flex-start;
+      margin: 10px 0 0;
+      font-size: 12px;
+      color: var(--pencil);
     }
-    .status.success {
-      display: block;
-      background-color: #d4edda;
-      color: #155724;
+    .status::before {
+      content: "";
+      flex: none;
+      width: 9px;
+      height: 9px;
+      margin-top: 4px;
+      border: 1.5px solid var(--ink);
+      border-radius: 50%;
+      background: var(--ink);
     }
-    .status.error {
-      display: block;
-      background-color: #f8d7da;
-      color: #721c24;
+    .status.success { display: flex; }
+    .status.error { display: flex; color: var(--alert); }
+    .status.error::before { background: transparent; border-color: var(--alert); }
+
+    .foot {
+      margin-top: 16px;
+      padding-top: 8px;
+      border-top: 1px solid var(--ink);
+      font: 500 11px/1.4 var(--font-label);
+      color: var(--pencil-muted);
     }
-    .footer {
-      text-align: center;
-      margin-top: 12px;
-      font-size: 11px;
-      color: #8b949e;
-    }
-    .footer a {
-      color: #8b949e;
-    }
-    .info {
-      font-size: 11px;
-      color: #57606a;
-      line-height: 1.4;
+    .foot a { color: var(--pencil); text-decoration: none; border-bottom: 1px solid var(--ink); }
+    .foot a:hover { color: var(--ink); }
+    .foot a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .toggle input:checked + .bubble .scribble { transition: none; }
+      .save, .bubble, .test-status { transition: none; }
     }
   </style>
 </head>
 <body>
-  <div class="header">
-    <span class="logo">🤖</span>
-    <h1>netAIcad</h1>
-  </div>
+  <div class="sheet">
+    <header class="head marked">
+      <h1 class="wordmark">
+        netAIcad
+        <svg viewBox="0 0 12 18" aria-hidden="true"><path d="M7.5 0 0 10.2h4.6L3.6 18 12 6.9H7.1L7.5 0Z"/></svg>
+      </h1>
+      <span class="version" id="version"></span>
+    </header>
+    <p class="subtitle">Answers and auto-complete for your Netacad course</p>
 
-  <div class="field">
-    <label for="openAiApiKey">OpenAI API Key</label>
-    <div class="input-row">
-      <input type="password" id="openAiApiKey" placeholder="sk-...">
-      <button type="button" class="test-btn" id="testOpenAi">Test</button>
+    <div class="field marked">
+      <label class="label" for="walkAiProvider">Answers from <span>· walk and quizzes</span></label>
+      <select id="walkAiProvider">
+        <option value="auto">Auto (API key if saved, else ChatGPT Web)</option>
+        <option value="chatgpt-web">ChatGPT Web (no key, log in at chatgpt.com)</option>
+        <option value="gemini-web">Gemini Web (no key, log in at gemini.google.com)</option>
+        <option value="gemini">Gemini API (needs key)</option>
+        <option value="gpt">GPT API (needs key)</option>
+        <option value="off">Off (leave questions for manual work)</option>
+      </select>
+      <p class="hint">For the Web options, stay logged in to that site in this browser.</p>
     </div>
-    <div class="field-footer">
-      <a href="https://platform.openai.com/api-keys" target="_blank">Get key</a>
-      <span class="test-status" id="openAiStatus"></span>
+
+    <div class="field marked">
+      <span class="label">Module walk <span>· what it may do</span></span>
+      <label class="toggle" for="walkSolveQuizzes">
+        <input type="checkbox" id="walkSolveQuizzes" checked />
+        <span class="bubble"><svg class="scribble" viewBox="0 0 40 40" aria-hidden="true"><path d="M8 11 29 5 5 18 35 10 5 25 35 17 6 32 34 24 12 37 30 33"/></svg></span>
+        <span>
+          <span class="toggle-name">Solve module quizzes</span>
+          <span class="toggle-hint">Course final exams and certification exams stay with you.</span>
+        </span>
+      </label>
+      <label class="toggle" for="walkSubmitQuizzes">
+        <input type="checkbox" id="walkSubmitQuizzes" />
+        <span class="bubble"><svg class="scribble" viewBox="0 0 40 40" aria-hidden="true"><path d="M8 11 29 5 5 18 35 10 5 25 35 17 6 32 34 24 12 37 30 33"/></svg></span>
+        <span>
+          <span class="toggle-name">Press "Submit my assessment"</span>
+          <span class="toggle-hint">Also applies to the quiz buttons. When off, solving stops on the submit screen so you can review first.</span>
+        </span>
+      </label>
+      <label class="toggle" for="walkAnswerSurveys">
+        <input type="checkbox" id="walkAnswerSurveys" />
+        <span class="bubble"><svg class="scribble" viewBox="0 0 40 40" aria-hidden="true"><path d="M8 11 29 5 5 18 35 10 5 25 35 17 6 32 34 24 12 37 30 33"/></svg></span>
+        <span>
+          <span class="toggle-name">Answer Lab Surveys with Neutral</span>
+          <span class="toggle-hint">Every rating gets the middle option and is sent to Cisco as feedback.</span>
+        </span>
+      </label>
+      <label class="toggle" for="walkClickResources">
+        <input type="checkbox" id="walkClickResources" />
+        <span class="bubble"><svg class="scribble" viewBox="0 0 40 40" aria-hidden="true"><path d="M8 11 29 5 5 18 35 10 5 25 35 17 6 32 34 24 12 37 30 33"/></svg></span>
+        <span>
+          <span class="toggle-name">Open download and resource links</span>
+          <span class="toggle-hint">Downloads lab files and opens extra tabs.</span>
+        </span>
+      </label>
     </div>
-  </div>
 
-  <div class="field">
-    <label for="geminiApiKey">Gemini API Key (Google AI Studio)</label>
-    <div class="input-row">
-      <input type="password" id="geminiApiKey" placeholder="AIza... or AQ....">
-      <button type="button" class="test-btn" id="testGemini">Test</button>
+    <div class="field marked">
+      <span class="label">Quiz buttons</span>
+      <label class="toggle" for="autoSolveApi">
+        <input type="checkbox" id="autoSolveApi" />
+        <span class="bubble"><svg class="scribble" viewBox="0 0 40 40" aria-hidden="true"><path d="M8 11 29 5 5 18 35 10 5 25 35 17 6 32 34 24 12 37 30 33"/></svg></span>
+        <span>
+          <span class="toggle-name">Solve the whole quiz in one click</span>
+          <span class="toggle-hint">The GPT and Gemini buttons keep answering until the quiz ends. Click again to stop.</span>
+        </span>
+      </label>
     </div>
-    <div class="field-footer">
-      <a href="https://aistudio.google.com/apikey" target="_blank">Get free key</a>
-      <span class="test-status" id="geminiStatus"></span>
+
+    <details class="field keys marked">
+      <summary><span class="label">API keys <span>· optional</span></span></summary>
+
+      <div class="key-field">
+        <label class="key-name" for="openAiApiKey">OpenAI API key</label>
+        <div class="input-row">
+          <input class="key-input" type="password" id="openAiApiKey" placeholder="sk-..." autocomplete="off" />
+          <button type="button" class="test-btn" id="testOpenAi">Test</button>
+        </div>
+        <div class="field-footer">
+          <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">Get a key</a>
+          <span class="test-status" id="openAiStatus"></span>
+        </div>
+      </div>
+
+      <div class="key-field">
+        <label class="key-name" for="geminiApiKey">Gemini API key (Google AI Studio)</label>
+        <div class="input-row">
+          <input class="key-input" type="password" id="geminiApiKey" placeholder="AIza..." autocomplete="off" />
+          <button type="button" class="test-btn" id="testGemini">Test</button>
+        </div>
+        <div class="field-footer">
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a free key</a>
+          <span class="test-status" id="geminiStatus"></span>
+        </div>
+      </div>
+
+      <div class="key-field">
+        <label class="key-name" for="geminiModel">Gemini model</label>
+        <select id="geminiModel">
+          <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (free tier, recommended)</option>
+          <option value="gemini-3.8-flash">Gemini 3.8 Flash (free tier)</option>
+          <option value="gemini-2.5-flash">Gemini 2.5 Flash (legacy)</option>
+        </select>
+      </div>
+    </details>
+
+    <div class="actions marked">
+      <button class="save" id="saveBtn" type="button">Save</button>
+      <p class="status" id="status" role="status"></p>
     </div>
+
+    <footer class="foot">
+      Made by <a href="https://zaid.sh" target="_blank" rel="noopener">Muhammad Zaid</a>
+    </footer>
   </div>
-
-  <div class="field">
-    <label for="geminiModel">Gemini Model</label>
-    <select id="geminiModel">
-      <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Free Tier — Recommended)</option>
-      <option value="gemini-3.8-flash">Gemini 3.8 Flash (Free Tier)</option>
-      <option value="gemini-2.5-flash">Gemini 2.5 Flash (Legacy)</option>
-    </select>
-  </div>
-
-  <label class="checkbox-row" for="autoSolveApi">
-    <input type="checkbox" id="autoSolveApi">
-    <span>
-      <span class="checkbox-label">Auto-solve entire quiz (GPT / Gemini)</span>
-      <span class="checkbox-hint">Automatically solves all remaining questions in a quiz. Click the button again to stop.</span>
-    </span>
-  </label>
-
-  <label class="checkbox-row" for="walkClickResources">
-    <input type="checkbox" id="walkClickResources">
-    <span>
-      <span class="checkbox-label">Click resource/download links during module walk</span>
-      <span class="checkbox-hint">Off by default to avoid unexpected file downloads or opening extra tabs.</span>
-    </span>
-  </label>
-
-  <div class="info" style="margin-bottom: 10px;">
-    🌐 <strong>Web AI</strong> (no API key needed): the quiz page's "Web AI" button opens a real ChatGPT tab for you. Make sure you're logged in there.
-  </div>
-
-  <button id="saveBtn" class="save-btn">Save Settings</button>
-  <div class="status" id="status"></div>
-
-  <div class="footer">by <a href="https://zaid.sh" target="_blank">Muhammad Zaid</a></div>
 
   <script src="popup.js"></script>
 </body>
