@@ -229,6 +229,10 @@ function isGradedSectionName(name) {
   return /\b(?:quiz|exam|exame|checkpoint|ponto\s+de\s+verifica[çc][ãa]o|assessment|avalia[çc][ãa]o|test|teste|question[áa]rio)\b/i.test(trimmed);
 }
 
+function isSurveyName(name) {
+  return /\b(?:survey|pesquisa|feedback)\b/i.test((name || '').trim());
+}
+
 function isSurveyOrFinalExamName(name) {
   return /\b(?:survey|pesquisa|feedback|final\s+exam|exame\s+final|certification|certifica[çc][ãa]o)\b/i.test(
     (name || '').trim()
@@ -320,6 +324,7 @@ if (typeof module !== 'undefined') {
     parseOutlineTopicText,
     isLabOrPracticeName,
     isGradedSectionName,
+    isSurveyName,
     isSurveyOrFinalExamName,
     isSubmitButtonText,
     isExcludedRevealButtonText,

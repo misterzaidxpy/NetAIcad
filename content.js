@@ -113,13 +113,67 @@ function getAbsolutePageRect(element) {
 // This is the ONE shared polling helper — used wherever a fixed timeout was
 // previously load-bearing (SPA navigation settling, async completion-status
 // tracking, iframe/heading readiness).
+//
+// Stop is instant: every wait goes through delay(), which resolves the
+// moment Stop is pressed, and waitFor gives up (returns false) as soon as a
+// stop is requested, so no caller sits out a timer after the user clicked
+// Stop. Callers already treat false as "didn't happen" and then hit their
+// own stop check.
 async function waitFor(predicate, timeoutMs, intervalMs = 200) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (isStopRequested()) return false;
     if (predicate()) return true;
-    await new Promise((r) => setTimeout(r, intervalMs));
+    await delay(intervalMs);
   }
-  return predicate();
+  return !isStopRequested() && predicate();
+}
+
+// True while the user has asked the module walker or the quiz auto-solver to
+// stop and that run is still unwinding. Each run clears its own flag when it
+// finishes, so a later run starts clean.
+function isStopRequested() {
+  return moduleWalkState.stopRequested || quizAutoSolveState.stopRequested;
+}
+
+const stopWaiters = new Set();
+
+// Wakes every pending delay() at once when Stop is pressed.
+function notifyStop() {
+  const waiters = [...stopWaiters];
+  stopWaiters.clear();
+  waiters.forEach((wake) => wake());
+}
+
+// setTimeout-based pause that ends early when Stop is pressed.
+function delay(ms) {
+  return new Promise((resolve) => {
+    if (isStopRequested()) {
+      resolve();
+      return;
+    }
+    let timer = null;
+    const wake = () => {
+      clearTimeout(timer);
+      stopWaiters.delete(wake);
+      resolve();
+    };
+    timer = setTimeout(wake, ms);
+    stopWaiters.add(wake);
+  });
+}
+
+// Awaits `promise` unless Stop is pressed first; then resolves to
+// { stopped: true } right away and the late result is ignored (an AI request
+// already sent can't be called back, but its answer is never applied).
+function untilStopped(promise) {
+  if (isStopRequested()) return Promise.resolve({ stopped: true });
+  let wake = null;
+  const stopped = new Promise((resolve) => {
+    wake = () => resolve({ stopped: true });
+    stopWaiters.add(wake);
+  });
+  return Promise.race([promise, stopped]).finally(() => stopWaiters.delete(wake));
 }
 
 // Clicks `element`. Netacad's Angular-based custom widgets (confirmed on the
@@ -127,7 +181,7 @@ async function waitFor(predicate, timeoutMs, intervalMs = 200) {
 // doesn't report success after a plain click, this falls back to a
 // chrome.debugger-dispatched trusted click via the background script.
 async function robustClick(element, verify) {
-  if (!element) return false;
+  if (!element || isStopRequested()) return false;
 
   if (element.scrollIntoView) {
     element.scrollIntoView({ block: 'center' });
@@ -147,6 +201,7 @@ async function robustClick(element, verify) {
     return true;
   }
 
+  if (isStopRequested()) return false;
   console.log('⚠️ Plain click did not register, retrying via chrome.debugger:', element);
   const { x, y } = getAbsolutePageRect(element);
   let cdpResult;
@@ -173,14 +228,36 @@ function isElementVisible(el, doc = document) {
   return !style || (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0');
 }
 
+// True when `el` overlaps the visible part of its document's window. Netacad
+// quizzes are a sideways carousel that keeps every screen mounted and
+// "visible" by CSS: confirmed live (Ethical Hacker 3.5.3), the final submit
+// screen sits ~28000px off to the right while question 1 is shown. Without
+// a window, assume visible (CSS visibility is still checked separately).
+function isWithinViewport(el, doc) {
+  const view = doc && doc.defaultView;
+  if (!view || !view.innerWidth || typeof el.getBoundingClientRect !== 'function') return true;
+  const r = el.getBoundingClientRect();
+  const right = r.right !== undefined ? r.right : r.left + r.width;
+  const bottom = r.bottom !== undefined ? r.bottom : r.top + r.height;
+  return r.width > 0 && r.height > 0 && right > 0 && r.left < view.innerWidth && bottom > 0 && r.top < (view.innerHeight || Infinity);
+}
+
 function isOnQuizSubmissionScreen(targetDoc = document) {
   if (!targetDoc || !targetDoc.body) return false;
+  const shown = (el) => isElementVisible(el, targetDoc) && isWithinViewport(el, targetDoc);
+
+  // A visible "N of M Questions" counter means a question is on screen, so
+  // this is not the submit screen, whatever else is mounted off-screen.
+  const counters = findInShadowDOM('.question-label', targetDoc);
+  if (counters.some((el) => shown(el) && /\d/.test(el.textContent || ''))) {
+    return false;
+  }
 
   const submitContainers = findInShadowDOM(
-    '.assessment-submit, assessment-submit-view, .submit-page, [class*="submit-page"]',
+    'finalscreen-view, .assessment-submit, assessment-submit-view, .submit-page, [class*="submit-page"]',
     targetDoc
   );
-  if (submitContainers.some((el) => isElementVisible(el, targetDoc))) {
+  if (submitContainers.some(shown)) {
     return true;
   }
 
@@ -189,7 +266,7 @@ function isOnQuizSubmissionScreen(targetDoc = document) {
     if (el.children && el.children.length > 3) continue;
     const text = (el.textContent || '').trim();
     if (!text || text.length > 250) continue;
-    if (isQuizSubmissionScreenText(text) && isElementVisible(el, targetDoc)) {
+    if (isQuizSubmissionScreenText(text) && shown(el)) {
       return true;
     }
   }
@@ -539,7 +616,7 @@ function extractMatchingQuestionData() {
       try {
         options = findInShadowDOM('.dropdown__item.js-dropdown-list-item', row.ownerDocument)
           .filter((opt) => opt.offsetParent !== null)
-          .map((opt) => (opt.textContent || '').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim());
+          .map((opt) => (opt.textContent || '').replace(/\s+/g, ' ').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim());
       } finally {
         dropdownBtn.click();
       }
@@ -824,7 +901,7 @@ async function selectAndSubmitMatchingAnswer(rowAnswers) {
       return options.length > 0;
     }, 1000, 30);
     const target = options.find(
-      (opt) => (opt.textContent || '').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim() === answer.option
+      (opt) => (opt.textContent || '').replace(/\s+/g, ' ').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim() === answer.option
     );
     if (!target) continue;
 
@@ -1046,7 +1123,10 @@ async function fetchAndApplyAnswer(questionData, modelType) {
         images,
       };
 
-  const response = await chrome.runtime.sendMessage(message);
+  const response = await untilStopped(chrome.runtime.sendMessage(message));
+  if (response && response.stopped) {
+    return { success: false, error: 'Stopped by user.', stopped: true };
+  }
   console.log('AI Response received:', response);
 
   if (!response.success) {
@@ -1073,6 +1153,10 @@ const quizAutoSolveState = { running: false, stopRequested: false };
 
 function stopQuizAutoSolve() {
   quizAutoSolveState.stopRequested = true;
+  notifyStop();
+  if (quizAutoSolveState.running) {
+    removeOverlayAfterDelay('Stopped by user.', 2000, 'netacad-ai-quizsolve-overlay');
+  }
 }
 
 // A stable-ish signature for "is this the same question as before" — used to
@@ -1098,6 +1182,151 @@ function getProviderDisplayName(modelType) {
 // moment anything doesn't go as expected — a wrong AI answer submitted
 // automatically can't be undone, so failing safe here matters more than
 // powering through.
+// The full-quiz loop, shared by the quiz buttons (autoSolveQuiz below) and
+// the module walker (through the course-frame bridge further down). It only
+// reports progress through onProgress and returns a summary; showing it is
+// up to the caller. With submitAssessment, the final "Submit my assessment"
+// screen is submitted too; otherwise the loop stops there for review.
+async function runQuizSolveLoop(modelType, { onProgress = () => {}, submitAssessment = false } = {}) {
+  const providerLabel = getProviderDisplayName(modelType);
+  let solvedCount = 0;
+  const summary = (text, extra = {}) => ({ text, solved: solvedCount, ...extra });
+
+  if (!chrome.runtime || !chrome.runtime.id) {
+    throw new Error('Extension was reloaded — this page still has the old version. Refresh this tab and try again.');
+  }
+
+  const atSubmissionScreen = async (total) => {
+    const counted = total ? `${solvedCount} of ${total}` : `${solvedCount}`;
+    if (!submitAssessment) {
+      return summary(`Done — solved ${counted} question(s). Review and submit your assessment.`, { finished: true });
+    }
+    const submitted = await submitFinalAssessment();
+    return summary(
+      submitted
+        ? `Done — solved ${counted} question(s) and submitted the assessment.`
+        : `Done — solved ${counted} question(s), but couldn't press "Submit my assessment". Submit it yourself.`,
+      { finished: true, submittedAssessment: submitted }
+    );
+  };
+
+  while (!quizAutoSolveState.stopRequested) {
+    if (isOnQuizSubmissionScreen(document)) {
+      return atSubmissionScreen(null);
+    }
+
+    const questionData = extractQuestionDataSync();
+    if (!questionData) {
+      return summary(
+        solvedCount > 0
+          ? `Done — solved ${solvedCount} question(s). No further question found.`
+          : 'Could not find a quiz question on this page.',
+        { finished: solvedCount > 0 }
+      );
+    }
+
+    // Netacad's own question progress badge is a far more reliable
+    // progress/advancement signal than anything inferred from extracted
+    // question content — prefer it, and only fall back to comparing
+    // question text if the badge isn't present for some reason.
+    const progress = getQuizProgress();
+    const progressLabel = progress ? `question ${progress.current} of ${progress.total}` : `question ${solvedCount + 1}`;
+    onProgress(`${providerLabel}: solving ${progressLabel}…`);
+    const prevSignature = questionSignature(questionData);
+
+    const result = await fetchAndApplyAnswer(questionData, modelType);
+    if (quizAutoSolveState.stopRequested) break;
+    if (!result.success) {
+      return summary(`Stopped after ${solvedCount} question(s): ${result.error}`);
+    }
+    if (!result.submitted) {
+      return summary(`Solved ${solvedCount} question(s), but couldn't submit this one — it's highlighted for manual review.`);
+    }
+
+    solvedCount++;
+    if (quizAutoSolveState.stopRequested) break;
+
+    if (progress && progress.current >= progress.total) {
+      onProgress(`Solved ${progress.current} of ${progress.total} — finalizing…`);
+      await waitFor(() => isOnQuizSubmissionScreen(document) || !getQuizProgress(), 3000, 100);
+      if (quizAutoSolveState.stopRequested) break;
+      return atSubmissionScreen(progress.total);
+    }
+
+    onProgress(`Solved ${solvedCount}${progress ? ` of ${progress.total}` : ''} — waiting for next question…`);
+    const advanced = await waitFor(() => {
+      if (isOnQuizSubmissionScreen(document)) return true;
+      const nextProgress = getQuizProgress();
+      if (progress && nextProgress) {
+        return nextProgress.current !== progress.current;
+      }
+      const nextData = extractQuestionDataSync();
+      return !nextData || questionSignature(nextData) !== prevSignature;
+    }, 8000);
+    if (quizAutoSolveState.stopRequested) break;
+
+    if (!advanced) {
+      return summary(`Solved ${solvedCount} question(s) — stopped (next question didn't load).`);
+    }
+
+    await delay(600);
+  }
+  return summary(`Stopped by user after ${solvedCount} question(s).`, { stopped: true });
+}
+
+// Submits the finished assessment. Confirmed live (Ethical Hacker 3.5.3):
+// the final "Submit My Assessment" screen (<finalscreen-view>) has a "Yes,
+// confirm my submission." checkbox (#confirm-exam) and a Submit button
+// (.adaptive-assessment-submit) that stays greyed out (is-disabled) until the
+// box is ticked. Older layouts may instead show a "Submit my assessment"
+// button followed by a confirmation dialog. If nothing usable is found,
+// nothing is submitted and the caller reports it.
+async function submitFinalAssessment() {
+  // Never submit unless the final screen is really the one showing
+  if (!isOnQuizSubmissionScreen(document)) return false;
+  const isOff = (b) => b.disabled || b.classList.contains('is-disabled');
+
+  const confirmBox = findInShadowDOM('input[type="checkbox"]', document).find(
+    (i) => i.id === 'confirm-exam' || /confirm|confirmar/i.test(((i.closest && i.closest('label')) || i.parentElement || {}).textContent || '')
+  );
+  if (confirmBox) {
+    if (!confirmBox.checked) await robustClick(confirmBox, () => confirmBox.checked);
+    if (isStopRequested() || !confirmBox.checked) return false;
+    let submit = null;
+    await waitFor(() => {
+      submit = findInShadowDOM('button', document).find(
+        (b) =>
+          (b.classList.contains('adaptive-assessment-submit') || /^(?:submit|enviar)$/i.test((b.textContent || '').trim())) &&
+          !isOff(b)
+      );
+      return !!submit;
+    }, 3000, 100);
+    if (!submit || isStopRequested()) return false;
+    await robustClick(submit);
+    return !isStopRequested();
+  }
+
+  const submitButton = findInShadowDOM('button', document).find((b) =>
+    /submit\s+(?:my\s+)?assessment|enviar\s+(?:minha\s+)?avalia[cç][aã]o/i.test(
+      `${b.textContent || ''} ${(b.getAttribute && b.getAttribute('aria-label')) || ''}`
+    )
+  );
+  if (!submitButton || isOff(submitButton)) return false;
+  await robustClick(submitButton);
+  if (isStopRequested()) return false;
+
+  // Optional confirmation dialog
+  let confirm = null;
+  await waitFor(() => {
+    confirm = findInShadowDOM('[role="dialog"] button, [role="alertdialog"] button, .notify__popup button', document).find((b) =>
+      /^(?:submit|yes|confirm|ok|enviar|sim|confirmar)$/i.test((b.textContent || '').trim())
+    );
+    return !!confirm || !isOnQuizSubmissionScreen(document);
+  }, 3000, 100);
+  if (confirm) await robustClick(confirm);
+  return !isStopRequested();
+}
+
 async function autoSolveQuiz(button, modelType, originalIcon) {
   const providerLabel = getProviderDisplayName(modelType);
   const originalTitle = button.title;
@@ -1114,99 +1343,108 @@ async function autoSolveQuiz(button, modelType, originalIcon) {
   createOverlay(document, overlayOpts);
   const finish = (text, delayMs) => removeOverlayAfterDelay(text, delayMs, overlayOpts.overlayId);
 
-  let solvedCount = 0;
   try {
-    if (!chrome.runtime || !chrome.runtime.id) {
-      throw new Error(
-        'Extension was reloaded — this page still has the old version. Refresh this tab and try again.'
-      );
-    }
-
-    while (!quizAutoSolveState.stopRequested) {
-      if (isOnQuizSubmissionScreen(document)) {
-        finish(
-          `Done — solved ${solvedCount} question(s). Review and submit your assessment.`,
-          6000
-        );
-        break;
-      }
-
-      const questionData = extractQuestionDataSync();
-      if (!questionData) {
-        finish(
-          solvedCount > 0
-            ? `Done — solved ${solvedCount} question(s). No further question found.`
-            : 'Could not find a quiz question on this page.',
-          4000
-        );
-        break;
-      }
-
-      // Netacad's own question progress badge is a far more reliable
-      // progress/advancement signal than anything inferred from extracted
-      // question content — prefer it, and only fall back to comparing
-      // question text if the badge isn't present for some reason.
-      const progress = getQuizProgress();
-      const progressLabel = progress ? `question ${progress.current} of ${progress.total}` : `question ${solvedCount + 1}`;
-      updateOverlay(`${providerLabel}: solving ${progressLabel}…`, overlayOpts.overlayId);
-      const prevSignature = questionSignature(questionData);
-
-      const result = await fetchAndApplyAnswer(questionData, modelType);
-      if (!result.success) {
-        finish(`Stopped after ${solvedCount} question(s): ${result.error}`, 6000);
-        break;
-      }
-      if (!result.submitted) {
-        finish(
-          `Solved ${solvedCount} question(s), but couldn't submit this one — it's highlighted for manual review.`,
-          6000
-        );
-        break;
-      }
-
-      solvedCount++;
-      if (quizAutoSolveState.stopRequested) {
-        finish(`Stopped by user after ${solvedCount} question(s).`, 4000);
-        break;
-      }
-
-      if (progress && progress.current >= progress.total) {
-        updateOverlay(`Solved ${progress.current} of ${progress.total} — finalizing…`, overlayOpts.overlayId);
-        await waitFor(() => isOnQuizSubmissionScreen(document) || !getQuizProgress(), 3000, 100);
-        finish(
-          `Done — solved ${solvedCount} of ${progress.total} question(s). Review and submit your assessment.`,
-          6000
-        );
-        break;
-      }
-
-      updateOverlay(`Solved ${solvedCount}${progress ? ` of ${progress.total}` : ''} — waiting for next question…`, overlayOpts.overlayId);
-      const advanced = await waitFor(() => {
-        if (isOnQuizSubmissionScreen(document)) return true;
-        const nextProgress = getQuizProgress();
-        if (progress && nextProgress) {
-          return nextProgress.current !== progress.current;
-        }
-        const nextData = extractQuestionDataSync();
-        return !nextData || questionSignature(nextData) !== prevSignature;
-      }, 8000);
-
-      if (!advanced) {
-        finish(`Solved ${solvedCount} question(s) — stopped (next question didn't load).`, 6000);
-        break;
-      }
-
-      await new Promise((r) => setTimeout(r, 600));
-    }
+    // The quiz buttons follow the same "Press Submit my assessment" setting
+    // as the module walk.
+    const { walkSubmitQuizzes = false } =
+      chrome.storage && chrome.storage.sync ? await chrome.storage.sync.get({ walkSubmitQuizzes: false }) : {};
+    const result = await runQuizSolveLoop(modelType, {
+      submitAssessment: Boolean(walkSubmitQuizzes),
+      onProgress: (text) => updateOverlay(text, overlayOpts.overlayId),
+    });
+    // A Stop click already updated the overlay on the spot.
+    if (!result.stopped) finish(result.text, 6000);
   } catch (error) {
     console.error(`❌ ${providerLabel} auto-solve error:`, error);
-    finish(`Stopped after ${solvedCount} question(s): ${error.message}`, 6000);
+    finish(`Stopped: ${error.message}`, 6000);
   } finally {
     quizAutoSolveState.running = false;
+    quizAutoSolveState.stopRequested = false;
     button.disabled = false;
     button.innerHTML = originalIcon;
     button.title = originalTitle;
   }
+}
+
+// --- Quiz bridge: walker (top page) <-> quiz solver (course frame) ---
+// The module walker runs in the top page's content script, but graded quiz
+// questions are read and answered by this script's own instance inside the
+// course iframe (all_frames). They talk with window.postMessage. The frame
+// only accepts requests from its own parent page on the same origin.
+
+function postToQuizFrame(message) {
+  if (window.top !== window.self) return false;
+  const iframe = getContentIframe();
+  if (!iframe || !iframe.contentWindow || typeof iframe.contentWindow.postMessage !== 'function') return false;
+  iframe.contentWindow.postMessage(message, window.location.origin);
+  return true;
+}
+
+// Top page: asks the course frame to solve the quiz on screen. Resolves with
+// the frame's summary, or an error summary if the frame never answers.
+function solveQuizInFrame({ modelType, submitAssessment, onProgress = () => {} }) {
+  return new Promise((resolve) => {
+    const iframe = getContentIframe();
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    let acknowledged = false;
+    const finish = (result) => {
+      window.removeEventListener('message', onMessage);
+      clearTimeout(ackTimer);
+      resolve(result);
+    };
+    function onMessage(event) {
+      if (!iframe || event.source !== iframe.contentWindow || event.origin !== window.location.origin) return;
+      const data = event.data || {};
+      if (data.id !== id) return;
+      if (data.type === 'netaicad:quizStarted') acknowledged = true;
+      if (data.type === 'netaicad:quizProgress') onProgress(data.text);
+      if (data.type === 'netaicad:quizDone') finish(data.result || { text: 'Quiz solver finished.' });
+    }
+    window.addEventListener('message', onMessage);
+    const ackTimer = setTimeout(() => {
+      if (!acknowledged) finish({ text: "The quiz solver in the course frame didn't respond. Refresh the page and try again.", error: true });
+    }, 5000);
+    if (!postToQuizFrame({ type: 'netaicad:solveQuiz', id, modelType, submitAssessment: Boolean(submitAssessment) })) {
+      finish({ text: "Couldn't reach the course frame.", error: true });
+    }
+  });
+}
+
+// Course frame: serves the requests above.
+if (typeof window !== 'undefined' && window.top !== window.self && typeof window.addEventListener === 'function') {
+  window.addEventListener('message', async (event) => {
+    if (event.source !== window.parent || event.origin !== window.location.origin) return;
+    const data = event.data;
+    if (!data || typeof data.type !== 'string') return;
+
+    if (data.type === 'netaicad:stopQuiz') {
+      stopQuizAutoSolve();
+      return;
+    }
+    if (data.type !== 'netaicad:solveQuiz' || !data.modelType) return;
+
+    const reply = (message) => event.source.postMessage({ ...message, id: data.id }, event.origin);
+    if (quizAutoSolveState.running) {
+      reply({ type: 'netaicad:quizDone', result: { text: 'A quiz auto-solve is already running.', error: true } });
+      return;
+    }
+    reply({ type: 'netaicad:quizStarted' });
+    quizAutoSolveState.running = true;
+    quizAutoSolveState.stopRequested = false;
+    let result;
+    try {
+      result = await runQuizSolveLoop(data.modelType, {
+        submitAssessment: data.submitAssessment,
+        onProgress: (text) => reply({ type: 'netaicad:quizProgress', text }),
+      });
+    } catch (error) {
+      result = { text: `Quiz solver error: ${error.message}`, error: true };
+    } finally {
+      quizAutoSolveState.running = false;
+      quizAutoSolveState.stopRequested = false;
+    }
+    reply({ type: 'netaicad:quizDone', result });
+  });
 }
 
 // Shared button click handler. originalIcon is the SVG markup to restore
@@ -1299,7 +1537,13 @@ function checkForQuiz() {
   if (quizAutoSolveState.running) return;
 
   const buttonsExist = document.getElementById('netacad-ai-helper-btn-gpt');
-  const quizActive = !!getQuizProgress();
+  // Also on the final "Submit My Assessment" screen (no question counter
+  // there), so a fully answered quiz can be submitted from the buttons.
+  // Checked through its own element, not a text scan, because this runs on
+  // every page change.
+  const quizActive =
+    !!getQuizProgress() ||
+    findInShadowDOM('finalscreen-view', document).some((el) => isElementVisible(el, document) && isWithinViewport(el, document));
 
   if (quizActive && !buttonsExist) {
     console.log('✅ Graded quiz detected, adding GPT/Gemini/Web AI buttons');
@@ -1352,12 +1596,19 @@ function initialize() {
     checkForCourseContent();
   });
 
-  if (document.body) {
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true
-    });
-  }
+  // Watch the whole document, not <body>: if the page's app replaces <body>
+  // while loading, an observer on the old one never fires again, and the
+  // quiz buttons never appeared when the page reopened behind Netacad's long
+  // "Checking for course progress" screen (seen live on Ethical Hacker
+  // 3.5.3). A light check every 2s is the backup if no mutation fires.
+  observer.observe(document.documentElement, {
+    childList: true,
+    subtree: true
+  });
+  setInterval(() => {
+    checkForQuiz();
+    checkForCourseContent();
+  }, 2000);
 }
 
 // Wait for complete page load (including iframes)
@@ -1663,17 +1914,30 @@ async function openTopic(topic) {
     );
   }, 2000, 30);
 
-  const navigated = await robustClick(topic.button, () => iframeShowsTopic(topic.number));
-  if (!navigated) {
+  // One plain click, then a full wait. Confirmed live (Ethical Hacker
+  // 3.4 → 3.5): a topic can take a couple of seconds to load, and the quick
+  // second click robustClick makes after 0.5s landed mid-load, leaving the
+  // page on the new topic while the course frame stayed on the old one (the
+  // "Couldn't navigate" error, right before the module quiz). If the frame
+  // really didn't follow, a second click after the wait brings it along;
+  // a trusted click is the last resort.
+  // No fixed "settle" delay after this: walkTopicSections does its own
+  // dynamic wait for .js-heading to actually render before doing anything else.
+  const shown = () => iframeShowsTopic(topic.number);
+  if (isStopRequested()) return;
+  topic.button.click();
+  let navigated = await waitFor(shown, 8000, 100);
+  if (!navigated && !isStopRequested()) {
+    topic.button.click();
+    navigated = await waitFor(shown, 8000, 100);
+  }
+  if (!navigated && !isStopRequested()) {
+    await robustClick(topic.button, shown);
+    navigated = await waitFor(shown, 8000, 100);
+  }
+  if (!navigated && !isStopRequested()) {
     throw new Error(`Couldn't navigate to topic "${topic.name}".`);
   }
-  // robustClick's own internal verify already gives some tolerance, but a
-  // slow SPA navigation can still take longer than that to actually swap
-  // the iframe content — poll for the same condition with a longer budget
-  // instead of assuming it's already settled. No fixed "settle" delay after
-  // this: walkTopicSections does its own dynamic wait for .js-heading to
-  // actually render before doing anything else.
-  await waitFor(() => iframeShowsTopic(topic.number), 8000);
 }
 
 // --- Module Walker: progress overlay ---
@@ -1958,9 +2222,12 @@ function getResourceTriggersInSection(sectionElements) {
   const links = findInShadowDOMMulti('a', sectionElements).filter((a) => {
     const href = ((a.getAttribute && a.getAttribute('href')) || '').trim();
     const target = ((a.getAttribute && a.getAttribute('target')) || '').trim();
+    // Only real downloads. Plain reference links that open in a new tab
+    // (target="_blank" to nmap.org, GitHub, Microsoft Learn) are part of the
+    // reading text: the section is completed by reading it, and clicking them
+    // only opened stray tabs (confirmed live on Ethical Hacker 3.1 and 3.2).
     return (
       a.hasAttribute('download') ||
-      target === '_blank' ||
       /\.(?:pka|pkt|pdf|zip|docx?|txt)(?:[?#]|$)/i.test(href)
     );
   });
@@ -1987,7 +2254,7 @@ function getResourceTriggersInSection(sectionElements) {
       return true;
     }
     const hasDownloadIcon = findInShadowDOM('material-icon, span', b).some((iconEl) =>
-      /^(?:file_download|download|get_app|open_in_new)$/i.test((iconEl.textContent || '').trim())
+      /^(?:file_download|download|get_app)$/i.test((iconEl.textContent || '').trim())
     );
     if (hasDownloadIcon) return true;
 
@@ -2039,18 +2306,39 @@ function getFlipcardTriggersInSection(sectionElements) {
   return [];
 }
 
+// The [class*="category-item"] style selectors also match each item's
+// wrapper and inner text nodes (confirmed live on Ethical Hacker 3.3.3:
+// "objectMatching-category-item-container", "-inner", "category-item-text",
+// "category-item-number", giving 28 "items" for 4 real ones), which threw
+// the left/right pairing out of step so Submit never enabled. Keep only the
+// clickable items; failing that, keep only the outermost matches.
+function pickClickableMatchingItems(elements) {
+  const unique = [...new Set(elements)];
+  const clickable = unique.filter(
+    (el) =>
+      el.tagName === 'BUTTON' ||
+      (el.getAttribute && (el.getAttribute('role') === 'button' || el.getAttribute('tabindex') === '0'))
+  );
+  if (clickable.length >= 2) return clickable;
+  return unique.filter((el) => !unique.some((other) => other !== el && other.contains && other.contains(el)));
+}
+
 function getLineMatchingPairs(sectionElements) {
   if (findInShadowDOMMulti('mcq-view, matching-dropdown-view', sectionElements).length > 0) {
     return null;
   }
 
-  const left = findInShadowDOMMulti(
-    '.objectMatching__category-item, .matching__category, [class*="category-item"], [class*="category__item"]',
-    sectionElements
+  const left = pickClickableMatchingItems(
+    findInShadowDOMMulti(
+      '.objectMatching__category-item, .matching__category, [class*="category-item"], [class*="category__item"]',
+      sectionElements
+    )
   );
-  const right = findInShadowDOMMulti(
-    '.objectMatching__option-item, .matching__option, [class*="option-item"], [class*="option__item"]',
-    sectionElements
+  const right = pickClickableMatchingItems(
+    findInShadowDOMMulti(
+      '.objectMatching__option-item, .matching__option, [class*="option-item"], [class*="option__item"]',
+      sectionElements
+    )
   );
   if (left.length >= 2 && right.length >= 2) {
     return { left, right };
@@ -2105,6 +2393,9 @@ function classifySection(sectionName, sectionElements) {
   if (findInShadowDOMMulti('mcq-view', sectionElements).length > 0) {
     return 'selfCheck';
   }
+  if (findInShadowDOMMulti('table-dropdown-view, fillblanks-view', sectionElements).length > 0) {
+    return 'tableDropdown';
+  }
   if (findInShadowDOMMulti('.matching__widget', sectionElements).length > 0) {
     return 'matching';
   }
@@ -2129,10 +2420,165 @@ function classifySection(sectionName, sectionElements) {
   return 'reading';
 }
 
+// The block or article a heading belongs to. Confirmed live (Ethical Hacker
+// 3.2.2, 3.2.4): for an article's title heading, getSectionContainerForHeading
+// returns only the title area, so the reading handler scrolled through a
+// handful of elements and the article's parts (text, tables, command windows)
+// never came on screen. A block heading ("Skills Check") maps to its
+// <block-view>; an article title maps to the whole <article-view>.
+function getSectionScopeRoot(heading) {
+  let node = heading;
+  for (let depth = 0; depth < 40 && node; depth++) {
+    const tag = node.tagName ? node.tagName.toLowerCase() : '';
+    if (tag === 'block-view' || tag === 'article-view') return node;
+    node = node.parentNode && node.parentNode.host ? node.parentNode.host : node.parentNode;
+  }
+  return null;
+}
+
+// Closes popups and dialogs left open on the page (hotgraphic pins, notify
+// popups, dialogs with a Close button), a few at a time in case closing one
+// reveals another. Never touches the extension's own overlay.
+async function closeOpenPopups(doc) {
+  if (!doc || !doc.body) return;
+  for (let round = 0; round < 3; round++) {
+    if (isStopRequested()) return;
+    if (await closeActivePopup(doc)) continue;
+    const dialogs = findInShadowDOM('[role="dialog"], [role="alertdialog"], .notify__popup', doc).filter(
+      (d) => isElementVisible(d, doc) && !(d.closest && d.closest('.ai-walker-overlay'))
+    );
+    const closeBtn = findInShadowDOMMulti('button', dialogs).find((b) => {
+      if (b.disabled || !isElementVisible(b, doc)) return false;
+      const label = `${(b.getAttribute && b.getAttribute('aria-label')) || ''} ${b.textContent || ''}`.trim();
+      return /^(?:close|fechar|cerrar|dismiss|×|x)\b/i.test(label) || /close|fechar|cerrar/i.test(label);
+    });
+    if (!closeBtn) return;
+    await robustClick(closeBtn);
+    await delay(150);
+  }
+}
+
+// While a walk runs, link clicks in the course never open anything (unless
+// the "open download and resource links" setting is on): the walker's
+// synthetic clicks can land on reference links (confirmed live: a Microsoft
+// Learn page opened mid-walk). The background also closes any tab the course
+// tab opens during the walk, for links opened by page scripts instead.
+const walkLinkGuard = { docs: new Set(), allowLinks: false };
+
+function blockLinkClick(event) {
+  if (!moduleWalkState.running) return;
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+  const link = path.find((el) => el && el.tagName === 'A' && el.getAttribute && el.getAttribute('href'));
+  if (!link) return;
+  const href = link.getAttribute('href') || '';
+  let leavesSite = false;
+  try {
+    leavesSite = new URL(href, window.location.href).origin !== window.location.origin;
+  } catch {
+    leavesSite = false;
+  }
+  // Same-site links in the outline (the walker opens quizzes through them)
+  // stay clickable. Downloads are allowed only when the user opted in.
+  const isDownload = link.hasAttribute('download') || /\.(?:pka|pkt|pdf|zip|docx?|txt)(?:[?#]|$)/i.test(href);
+  if (isDownload && walkLinkGuard.allowLinks) return;
+  const opensElsewhere = link.getAttribute('target') === '_blank' || isDownload || leavesSite;
+  if (opensElsewhere) event.preventDefault();
+}
+
+function armWalkLinkGuard(doc, allowLinks) {
+  walkLinkGuard.allowLinks = Boolean(allowLinks);
+  if (!doc || walkLinkGuard.docs.has(doc) || typeof doc.addEventListener !== 'function') return;
+  doc.addEventListener('click', blockLinkClick, true);
+  walkLinkGuard.docs.add(doc);
+}
+
+// Tells the background to close tabs this course tab opens while a walk runs.
+function setBackgroundWalkGuard(on) {
+  try {
+    const sent = chrome.runtime.sendMessage({ action: 'walkGuard', on: Boolean(on) });
+    if (sent && typeof sent.catch === 'function') sent.catch(() => {});
+  } catch {
+    // Extension reloaded under this page; nothing to guard.
+  }
+}
+
+function disarmWalkLinkGuard() {
+  for (const doc of walkLinkGuard.docs) {
+    try {
+      doc.removeEventListener('click', blockLinkClick, true);
+    } catch {
+      // Document already gone.
+    }
+  }
+  walkLinkGuard.docs.clear();
+}
+
 async function handleReadingSection(sectionElements) {
+  // Confirmed live (Ethical Hacker 3.3.4): command-window and similar
+  // components only mark themselves complete after sitting on screen for a
+  // moment, so a single smooth scroll to the section's end flies past them
+  // and the section stays incomplete. Bring each unfinished component into
+  // view and give it up to 2s to complete before moving on. Only real
+  // components carry a layout class (is-full/is-left/is-right); their inner
+  // ".component" wrappers never complete, so they are left out.
+  const isRealComponent = (c) =>
+    c.classList.contains('is-full') || c.classList.contains('is-left') || c.classList.contains('is-right');
+
+  // Lab launchers (confirmed live, Ethical Hacker 3.1.4 "Lab - Using OSINT
+  // Tools"): a <pagetracer-view> button that opens the lab instructions in a
+  // popup with a Close button. Opening it completes that part; the popup is
+  // closed right away.
+  for (const launcher of [...new Set(findInShadowDOMMulti('pagetracer-view', sectionElements))]) {
+    if (isStopRequested()) break;
+    const part = findInShadowDOM('.component', launcher).find(isRealComponent);
+    if (part && part.classList.contains('is-complete')) continue;
+    const button = findInShadowDOM('button', launcher)[0];
+    if (!button) continue;
+    if (launcher.scrollIntoView) launcher.scrollIntoView({ block: 'center' });
+    button.click();
+    if (part) await waitFor(() => part.classList.contains('is-complete'), 2000, 50);
+    await delay(300);
+    await closeOpenPopups(button.ownerDocument || document);
+  }
+
+  const pending = [...new Set(findInShadowDOMMulti('.component', sectionElements))].filter(
+    (c) => !c.classList.contains('is-complete') && isRealComponent(c)
+  );
+  for (const component of pending) {
+    if (isStopRequested()) break;
+    if (component.scrollIntoView) {
+      component.scrollIntoView({ block: 'center' });
+    }
+    if (await waitFor(() => component.classList.contains('is-complete'), 800, 50)) continue;
+    // Confirmed live (Ethical Hacker 3.1.5): a command window taller than
+    // the screen tracks each output line as it passes on screen, so it never
+    // completes from one centred view. Scroll through it in small steps.
+    await scrollThroughComponent(component);
+    await waitFor(() => component.classList.contains('is-complete'), 1500, 50);
+  }
+
   const target = sectionElements[sectionElements.length - 1] || sectionElements[0];
   await smoothScrollIntoView(target);
   return true;
+}
+
+// Scrolls the page from just above `component` to just past its bottom in
+// steps of a quarter screen, pausing briefly at each step.
+async function scrollThroughComponent(component) {
+  const doc = component.ownerDocument;
+  const scroller = doc && (doc.scrollingElement || doc.documentElement);
+  if (!scroller || typeof component.getBoundingClientRect !== 'function') return;
+  const view = doc.defaultView || {};
+  const viewHeight = view.innerHeight || 600;
+  const rect = component.getBoundingClientRect();
+  const start = scroller.scrollTop + rect.top - viewHeight * 0.25;
+  const end = scroller.scrollTop + rect.top + rect.height - viewHeight * 0.5;
+  const step = Math.max(60, Math.round(viewHeight * 0.25));
+  for (let y = start; y <= end + step; y += step) {
+    if (isStopRequested() || component.classList.contains('is-complete')) return;
+    scroller.scrollTop = Math.max(0, Math.round(y));
+    await delay(120);
+  }
 }
 
 // A real animated scroll (not an instant jump) — confirmed live: Netacad's
@@ -2204,7 +2650,7 @@ async function handleResourceSection(sectionElements) {
     await robustClick(trigger);
   }
 
-  await new Promise((r) => setTimeout(r, 1000));
+  await delay(1000);
   try {
     await chrome.runtime.sendMessage({ action: 'refocusOriginTab' });
   } catch {
@@ -2225,7 +2671,7 @@ function findActionSubmitButtons(containers) {
       return false;
     }
     const text = (b.textContent || '').trim();
-    if (/feedback|coment[áa]rios|redefinir|reset/i.test(text)) {
+    if (/feedback|coment[áa]rios|redefinir|reset|correct\s+answer|resposta\s+correta/i.test(text)) {
       return false;
     }
     const aria = (b.getAttribute && b.getAttribute('aria-label')) || '';
@@ -2254,7 +2700,7 @@ async function closeActivePopup(doc = document) {
   });
   if (!closeBtn) return false;
   await robustClick(closeBtn);
-  await new Promise((r) => setTimeout(r, 150));
+  await delay(150);
   return true;
 }
 
@@ -2316,7 +2762,7 @@ async function handleHotgraphicSection(sectionElements) {
       const nextBtn = findVisiblePopupNextButton(doc);
       if (!nextBtn) break;
       await robustClick(nextBtn);
-      await new Promise((r) => setTimeout(r, 250));
+      await delay(250);
     }
     await closeActivePopup(doc);
   }
@@ -2324,7 +2770,7 @@ async function handleHotgraphicSection(sectionElements) {
   for (let i = 1; i < pins.length; i++) {
     if (pins[i].classList.contains('is-visited')) continue;
     await robustClick(pins[i]);
-    await new Promise((r) => setTimeout(r, 250));
+    await delay(250);
     await closeActivePopup(doc);
   }
 
@@ -2358,7 +2804,7 @@ async function handleNarrativeSection(sectionElements) {
     if (!nextBtn) break;
     await robustClick(nextBtn);
     clickedAny = true;
-    await new Promise((r) => setTimeout(r, 300));
+    await delay(300);
   }
 
   const dots = findInShadowDOMMulti('.narrative__progress, .narrative__indicators button', sectionElements);
@@ -2366,7 +2812,7 @@ async function handleNarrativeSection(sectionElements) {
     if (dot.classList.contains('is-visited') || dot.classList.contains('is-selected')) continue;
     await robustClick(dot);
     clickedAny = true;
-    await new Promise((r) => setTimeout(r, 200));
+    await delay(200);
   }
 
   return clickedAny;
@@ -2382,7 +2828,7 @@ async function handleFlipcardSection(sectionElements) {
   const doc = (cards[0] && cards[0].ownerDocument) || document;
   for (const card of cards) {
     await robustClick(card);
-    await new Promise((r) => setTimeout(r, 250));
+    await delay(250);
     await closeActivePopup(doc);
   }
   return true;
@@ -2398,9 +2844,9 @@ async function handleLineMatchingSection(sectionElements) {
   const count = Math.min(pairs.left.length, pairs.right.length);
   for (let i = 0; i < count; i++) {
     await robustClick(pairs.left[i]);
-    await new Promise((r) => setTimeout(r, 150));
+    await delay(150);
     await robustClick(pairs.right[i]);
-    await new Promise((r) => setTimeout(r, 150));
+    await delay(150);
   }
 
   const submitButtons = findActionSubmitButtons(sectionElements);
@@ -2410,7 +2856,60 @@ async function handleLineMatchingSection(sectionElements) {
       await robustClick(btn, () => btn.disabled);
     }
   }
+
+  await delay(600);
+  await recoverObjectMatchingFromAnswer(sectionElements);
   return true;
+}
+
+// Object matching (confirmed live, Ethical Hacker 3.3.3 / 3.3.5): an answer
+// guessed in screen order is usually wrong, and a wrong submit leaves the
+// part incomplete. After a submit the exercise offers "Show correct answer",
+// which puts each description's correct category letter on screen. Read
+// those, Reset, pair them up again and Submit, with no AI needed. Also covers
+// an exercise left wrongly submitted by an earlier run.
+async function recoverObjectMatchingFromAnswer(sectionElements) {
+  const parts = () => ({
+    cats: findInShadowDOMMulti('button.objectMatching-category-item', sectionElements),
+    opts: findInShadowDOMMulti('button.objectMatching-option-item', sectionElements),
+  });
+  const letterOf = (b) => ((findInShadowDOM('.category-item-number', b)[0] || {}).textContent || '').trim();
+  const textOf = (b) => ((findInShadowDOM('.category-item-text', b)[0] || {}).textContent || '').replace(/\s+/g, ' ').trim();
+  const realParts = () =>
+    findInShadowDOMMulti('.component', sectionElements).filter(
+      (c) => c.classList.contains('is-full') || c.classList.contains('is-left') || c.classList.contains('is-right')
+    );
+  const button = (re) =>
+    findInShadowDOMMulti('button', sectionElements).find((b) => !b.disabled && re.test((b.textContent || '').trim()));
+
+  if (parts().opts.length === 0) return false;
+  if (realParts().length > 0 && realParts().every((c) => c.classList.contains('is-complete'))) return true;
+
+  const show = button(/^show\s+correct\s+answer$/i);
+  if (!show || isStopRequested()) return false;
+  await robustClick(show);
+  await delay(600);
+  const answer = parts()
+    .opts.map((o) => ({ text: textOf(o), letter: letterOf(o) }))
+    .filter((a) => a.text && a.letter);
+  if (answer.length === 0) return false;
+
+  const reset = button(/^reset$/i);
+  if (!reset || isStopRequested()) return false;
+  await robustClick(reset);
+  await delay(800);
+
+  for (const a of answer) {
+    if (isStopRequested()) return false;
+    const cat = parts().cats.find((b) => letterOf(b) === a.letter);
+    const opt = parts().opts.find((b) => textOf(b) === a.text);
+    if (!cat || !opt) continue;
+    cat.click();
+    await delay(200);
+    opt.click();
+    await delay(200);
+  }
+  return submitWithin(sectionElements);
 }
 
 function findShowAnswerButton(containers) {
@@ -2538,7 +3037,7 @@ async function handleSelfCheckSection(sectionElements) {
     const showAnswerBtn = findShowAnswerButton(scope);
     if (showAnswerBtn) {
       await robustClick(showAnswerBtn);
-      await new Promise((r) => setTimeout(r, 250));
+      await delay(250);
       const revealedItems = findInShadowDOMMulti('.mcq__item', scope);
       const correctIndices = [];
       revealedItems.forEach((item, idx) => {
@@ -2555,7 +3054,7 @@ async function handleSelfCheckSection(sectionElements) {
       const resetBtn = findResetButton(scope);
       if (correctIndices.length > 0 && resetBtn) {
         await robustClick(resetBtn);
-        await new Promise((r) => setTimeout(r, 300));
+        await delay(300);
         const freshItems = findInShadowDOMMulti('.mcq__item', scope);
         for (const idx of correctIndices) {
           const targetItem = freshItems[idx];
@@ -2587,7 +3086,7 @@ async function handleSelfCheckSection(sectionElements) {
           const resetBtn = findResetButton(scope);
           if (!resetBtn) break;
           await robustClick(resetBtn);
-          await new Promise((r) => setTimeout(r, 250));
+          await delay(250);
           const freshItems = findInShadowDOMMulti('.mcq__item', scope);
           const nextItem = freshItems[tryIdx];
           if (!nextItem) break;
@@ -2608,6 +3107,266 @@ async function handleSelfCheckSection(sectionElements) {
   }
 
   return anyHandled;
+}
+
+// --- Module walker: videos, Skills Check dropdowns, Lab Surveys ---
+
+// Confirmed live (Ethical Hacker 3.2 "Video Demonstration", an 8 minute
+// video): the player only creates its <video> once Play is pressed, and the
+// section completes when the video really plays to its end. Watching from
+// the start is not needed: mute it, jump to the last 3 seconds and let it
+// finish on its own (a real "ended", not a dispatched fake event).
+async function handleVideoSection(sectionElements) {
+  const players = findInShadowDOMMulti('media-view', sectionElements);
+  const scopes = players.length > 0 ? players : sectionElements;
+  let anyPlayed = false;
+
+  for (const scope of scopes) {
+    if (moduleWalkState.stopRequested) break;
+    if (scope.scrollIntoView) scope.scrollIntoView({ block: 'center' });
+
+    let video = findInShadowDOM('video', scope)[0];
+    if (!video) {
+      const playButton =
+        findInShadowDOM('.vjs-big-play-button', scope)[0] ||
+        findInShadowDOM('button', scope).find((b) => /^play\b/i.test((b.getAttribute('aria-label') || '').trim()));
+      if (!playButton) continue;
+      playButton.click();
+      await waitFor(() => !!(video = findInShadowDOM('video', scope)[0]), 10000, 100);
+    }
+    if (!video) continue;
+
+    await waitFor(() => Number.isFinite(video.duration) && video.duration > 0, 10000, 100);
+    if (!(video.duration > 0)) continue;
+
+    video.muted = true;
+    if (video.duration > 5) {
+      video.currentTime = video.duration - 3;
+    }
+    try {
+      await video.play();
+    } catch {
+      // Autoplay refusal: the waitFor below just times out and the section
+      // is listed for review.
+    }
+    await waitFor(() => video.ended, 15000, 100);
+    if (isStopRequested()) {
+      if (typeof video.pause === 'function') video.pause();
+      break;
+    }
+    anyPlayed = anyPlayed || video.ended;
+  }
+  return anyPlayed;
+}
+
+function getDropdownItems(container) {
+  return findInShadowDOM('.dropdown__item.js-dropdown-list-item', container);
+}
+
+function dropdownItemText(item) {
+  // Whitespace is folded first: the screen-reader suffix (", 3 of 3, not
+  // selected") follows a line break, which ".*$" can't match across, so the
+  // raw text used to leak into prompts and fail option matching (seen live
+  // on Ethical Hacker 3.2.10).
+  return (item.textContent || '').replace(/\s+/g, ' ').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim();
+}
+
+// Picks `optionText` in the dropdown inside `container`. Confirmed live on
+// table-dropdown slots: the option list is already in the page while closed,
+// and a plain click on the hidden item selects it. If that doesn't register,
+// open the dropdown first and click the now-visible item (never a trusted
+// click on a hidden item: its coordinates would land on something else).
+async function pickDropdownOption(container, optionText) {
+  const button = findInShadowDOM('.dropdown__btn.js-dropdown-btn', container)[0];
+  if (!button) return false;
+  const picked = () => (button.textContent || '').includes(optionText) && !isNotSelectedDropdownText(button.textContent || '');
+
+  if (isStopRequested()) return false;
+  const hiddenItem = getDropdownItems(container).find((it) => dropdownItemText(it) === optionText);
+  if (hiddenItem) {
+    hiddenItem.click();
+    if (await waitFor(picked, 500, 30)) return true;
+  }
+
+  await robustClick(button, () => button.getAttribute('aria-expanded') === 'true');
+  let visible = [];
+  await waitFor(() => {
+    visible = getDropdownItems(container).filter((it) => it.offsetParent !== null);
+    if (visible.length === 0) {
+      visible = getDropdownItems(container.ownerDocument || document).filter((it) => it.offsetParent !== null);
+    }
+    return visible.length > 0;
+  }, 1000, 30);
+  const target = visible.find((it) => dropdownItemText(it) === optionText);
+  if (!target) return false;
+  return robustClick(target, picked);
+}
+
+async function submitWithin(scopes) {
+  const submitButtons = findActionSubmitButtons(scopes);
+  await waitFor(() => submitButtons.some((b) => !b.disabled), 1000, 30);
+  let clicked = false;
+  for (const btn of submitButtons) {
+    if (!btn.disabled) {
+      await robustClick(btn, () => btn.disabled);
+      clicked = true;
+    }
+  }
+  return clicked;
+}
+
+// Lab "Skills Check" (confirmed live, Ethical Hacker 3.2.6): a
+// <table-dropdown-view> question such as "construct the nmap command that
+// created the output below", one dropdown per command part. These need real
+// answers, so each one goes to the AI chosen in the popup (same matching
+// request and answer format as the quiz buttons); with no AI available the
+// section is left for review.
+async function handleTableDropdownSection(sectionElements, aiProvider) {
+  // Also fill-in-the-blanks Skills Checks (confirmed live, Ethical Hacker
+  // 3.2.10: <fillblanks-view>, a sentence with one dropdown per blank).
+  const views = findInShadowDOMMulti('table-dropdown-view, fillblanks-view', sectionElements);
+  let anyAnswered = false;
+
+  for (const view of views) {
+    if (moduleWalkState.stopRequested) break;
+    if (view.scrollIntoView) view.scrollIntoView({ block: 'center' });
+
+    const isBlanks = (view.tagName || '').toLowerCase() === 'fillblanks-view';
+    const textParts = findInShadowDOM('.component__body-inner, .component__instruction-inner', view).map((el) =>
+      (el.textContent || '').trim()
+    );
+    if (isBlanks) {
+      // The sentence with its blanks (the dropdown text itself is left out)
+      const sentence = findInShadowDOM('.fillblanks__item', view)[0];
+      if (sentence) textParts.push(`Sentence with blanks: ${(sentence.textContent || '').replace(/\s+/g, ' ').trim()}`);
+    }
+    const question = [...new Set(textParts.filter(Boolean))].join('\n');
+    // Looked up afresh when needed: Reset rebuilds the dropdowns, and clicks
+    // on the old (removed) ones do nothing.
+    const getSlots = () =>
+      isBlanks
+        ? findInShadowDOM('.fillblanks__select-container', view)
+        : findInShadowDOM('table-dropdown-options-view', view);
+    const slots = getSlots();
+    const rows = slots.map((slot, index) => ({
+      index,
+      prompt:
+        index === 0
+          ? `${question}\n\nDropdown 1 of ${slots.length}`
+          : `Dropdown ${index + 1} of ${slots.length}`,
+      options: getDropdownItems(slot).map(dropdownItemText).filter(Boolean),
+    }));
+    if (rows.length === 0 || rows.some((r) => r.options.length === 0)) continue;
+
+    // Already answered correctly (or left wrong by an earlier run): no new attempt
+    if (await recoverDropdownsFromAnswer(view, getSlots, { onlyIfSubmitted: true })) {
+      anyAnswered = true;
+      continue;
+    }
+
+    if (!aiProvider) {
+      // No AI: guess the first option everywhere; the correct answer shown
+      // after the submit fixes it below.
+      for (let i = 0; i < slots.length; i++) await pickDropdownOption(slots[i], rows[i].options[0]);
+      if (await submitWithin([view])) anyAnswered = true;
+      await delay(600);
+      await recoverDropdownsFromAnswer(view, getSlots);
+      continue;
+    }
+
+    let response;
+    try {
+      response = await untilStopped(
+        chrome.runtime.sendMessage({ action: 'getAnswer', isMatching: true, rows, modelType: aiProvider, images: [] })
+      );
+    } catch (error) {
+      console.error('❌ Skills Check AI request failed:', error);
+      continue;
+    }
+    if (isStopRequested() || (response && response.stopped)) break;
+    if (!response || !response.success || !Array.isArray(response.rowAnswers)) {
+      console.warn('⚠️ Skills Check: no usable AI answer', response && response.error);
+      continue;
+    }
+
+    for (const answer of response.rowAnswers) {
+      const slot = slots[answer.index];
+      if (slot) await pickDropdownOption(slot, answer.option);
+    }
+    if (await submitWithin([view])) anyAnswered = true;
+    // Confirmed live (3.2.10): the AI can be wrong (it chose "0" bytes, the
+    // answer is 262144) and a wrong submit leaves the part incomplete.
+    await delay(600);
+    await recoverDropdownsFromAnswer(view, getSlots);
+  }
+  return anyAnswered;
+}
+
+// After a submit, a dropdown question offers "Show correct answer", which
+// fills each dropdown with its correct choice (shown as "selected <choice>").
+// Read those, Reset, pick them again and Submit. Returns true when the part
+// ends up complete. With onlyIfSubmitted, does nothing unless the question
+// was already submitted (no Submit button left to press).
+async function recoverDropdownsFromAnswer(view, getSlots, { onlyIfSubmitted = false } = {}) {
+  const isReal = (c) => c.classList.contains('is-full') || c.classList.contains('is-left') || c.classList.contains('is-right');
+  const parts = () => findInShadowDOM('.component', view).filter(isReal);
+  const allDone = () => parts().length > 0 && parts().every((c) => c.classList.contains('is-complete'));
+  const button = (re) => findInShadowDOM('button', view).find((b) => !b.disabled && re.test((b.textContent || '').trim()));
+
+  if (allDone()) return true;
+  if (onlyIfSubmitted && button(/^submit$/i)) return false;
+
+  const show = button(/^show\s+correct\s+answer$/i);
+  if (!show || isStopRequested()) return false;
+  await robustClick(show);
+  await delay(600);
+  const shown = getSlots().map((slot) => {
+    const b = findInShadowDOM('.dropdown__btn.js-dropdown-btn', slot)[0];
+    return b ? (b.textContent || '').replace(/\s+/g, ' ').trim().replace(/^selected\s+/i, '') : '';
+  });
+  if (shown.some((v) => !v || isNotSelectedDropdownText(v))) return false;
+
+  const reset = button(/^reset$/i);
+  if (!reset || isStopRequested()) return false;
+  await robustClick(reset);
+  await delay(800);
+  const freshSlots = getSlots();
+  for (let i = 0; i < freshSlots.length && i < shown.length; i++) {
+    if (isStopRequested()) return false;
+    await pickDropdownOption(freshSlots[i], shown[i]);
+  }
+  await submitWithin([view]);
+  await waitFor(allDone, 2000, 100);
+  return allDone();
+}
+
+// "Lab Survey" (opt-in only): Likert rows from Strongly Disagree to Strongly
+// Agree. Every row gets the middle option (Neutral on a 5-point scale).
+async function handleSurveySection(sectionElements) {
+  const rows = findInShadowDOMMulti('matching-dropdown-view', sectionElements);
+  if (rows.length === 0) return false;
+
+  for (const row of rows) {
+    if (moduleWalkState.stopRequested) return false;
+    let options = getDropdownItems(row).map(dropdownItemText).filter(Boolean);
+    if (options.length === 0) {
+      // Option list not rendered inside the row: open it to read it.
+      const button = findInShadowDOM('.dropdown__btn.js-dropdown-btn', row)[0];
+      if (!button) continue;
+      await robustClick(button, () => button.getAttribute('aria-expanded') === 'true');
+      await waitFor(() => {
+        options = getDropdownItems(row.ownerDocument || document)
+          .filter((it) => it.offsetParent !== null)
+          .map(dropdownItemText)
+          .filter(Boolean);
+        return options.length > 0;
+      }, 1000, 30);
+      button.click();
+    }
+    if (options.length === 0) continue;
+    await pickDropdownOption(row, options[Math.ceil((options.length - 1) / 2)]);
+  }
+  return submitWithin(sectionElements);
 }
 
 // Matching-dropdown rows (also used for Likert-scale "Lab Survey" widgets —
@@ -2636,7 +3395,7 @@ async function handleMatchingSection(sectionElements) {
     if (options.length === 0) continue;
 
     const beforeText = (dropdownBtn.textContent || '').trim();
-    const optText = (options[0].textContent || '').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim();
+    const optText = (options[0].textContent || '').replace(/\s+/g, ' ').replace(/,\s*\d+\s*(?:of|de|do)\s*\d+.*$/i, '').trim();
     await robustClick(options[0], () => {
       const afterText = (dropdownBtn.textContent || '').trim();
       return !isNotSelectedDropdownText(afterText) && (afterText !== beforeText || (optText && afterText.includes(optText)));
@@ -2655,27 +3414,165 @@ async function handleMatchingSection(sectionElements) {
 
 const moduleWalkState = { running: false, stopRequested: false };
 
+function resetWalkerButton() {
+  const iframe = getContentIframe();
+  const doc = iframe ? getAccessibleIframeDoc(iframe) : null;
+  const button = doc ? doc.getElementById('netacad-ai-walker-btn') : null;
+  if (button) {
+    button.innerHTML = ICON_WALKER;
+    button.title = 'Auto-Complete Module';
+  }
+}
+
+// Takes effect on the spot: wakes every pending wait, tells a quiz the walker
+// handed to the course frame to stop too, and updates the overlay and button
+// right away instead of after the current step unwinds.
 function stopModuleWalk() {
   moduleWalkState.stopRequested = true;
+  notifyStop();
+  if (moduleWalkState.running) {
+    postToQuizFrame({ type: 'netaicad:stopQuiz' });
+    removeOverlayAfterDelay('Stopped by user.', 2000);
+    resetWalkerButton();
+  }
+}
+
+// Module walker settings from the popup. walkAiProvider picks which AI
+// answers lab "Skills Check" questions and module quizzes: 'auto' (the
+// default) uses Gemini if a Gemini key is saved, else GPT if an OpenAI key is
+// saved, else ChatGPT Web, since most students have no API key and only need
+// to be logged in at chatgpt.com. 'off' never calls an AI.
+async function getWalkerSettings() {
+  const defaults = {
+    walkClickResources: false,
+    walkAnswerSurveys: false,
+    walkAiProvider: 'auto',
+    walkSolveQuizzes: true,
+    walkSubmitQuizzes: false,
+    geminiApiKey: '',
+    openAiApiKey: '',
+  };
+  const stored =
+    typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync
+      ? await chrome.storage.sync.get(defaults)
+      : defaults;
+  let aiProvider = stored.walkAiProvider || 'auto';
+  if (aiProvider === 'auto') {
+    aiProvider = stored.geminiApiKey ? 'gemini' : stored.openAiApiKey ? 'gpt' : 'chatgpt-web';
+  } else if (aiProvider === 'off') {
+    aiProvider = null;
+  }
+  return {
+    clickResources: Boolean(stored.walkClickResources),
+    answerSurveys: Boolean(stored.walkAnswerSurveys),
+    aiProvider,
+    solveQuizzes: stored.walkSolveQuizzes !== false,
+    submitQuizzes: Boolean(stored.walkSubmitQuizzes),
+  };
+}
+
+// Graded quizzes listed under the current topic in the outline (e.g.
+// "3.5.3 Quiz - Information Gathering ..."), not yet completed. Final exams,
+// certification exams and surveys are never included.
+function getOpenQuizItemsInOutline() {
+  return Array.from(document.querySelectorAll('a[role="treeitem"]'))
+    .filter((a) => a.offsetParent !== null)
+    .map((a) => {
+      const statusImg = a.querySelector('img[alt]');
+      return {
+        element: a,
+        name: (a.textContent || '').trim().replace(/\s+/g, ' '),
+        status: statusImg ? (statusImg.getAttribute('alt') || '').trim().toLowerCase() : '',
+      };
+    })
+    .filter((q) => isGradedSectionName(q.name) && !isSurveyOrFinalExamName(q.name) && q.status !== 'completed');
+}
+
+function findQuizStartButton() {
+  const doc = getAccessibleIframeDoc(getContentIframe());
+  if (!doc) return null;
+  const startScreens = findInShadowDOM('adaptive-start-screen-view', doc);
+  return (
+    findInShadowDOMMulti('button', startScreens).find(
+      (b) =>
+        !b.disabled &&
+        /^(?:start|retake|resume|continue|iniciar|come[cç]ar|comenzar|continuar|refazer|retomar)\b/i.test((b.textContent || '').trim())
+    ) || null
+  );
+}
+
+// Starts the graded quiz now on screen (pressing its Start button if the
+// start screen shows) and hands it to the quiz solver in the course frame.
+async function solveQuizHere(quizName, settings) {
+  // A quiz left on its final "Submit My Assessment" screen (every question
+  // answered, not yet submitted) has neither a Start button nor a question
+  // counter; the solver handles that screen directly.
+  const frameDoc = () => getAccessibleIframeDoc(getContentIframe());
+  const onSubmitScreen = () => !!frameDoc() && isOnQuizSubmissionScreen(frameDoc());
+  await waitFor(() => !!findQuizStartButton() || !!getQuizProgress() || onSubmitScreen(), 10000, 100);
+  if (isStopRequested()) return { text: 'Stopped by user.', stopped: true };
+
+  const startButton = findQuizStartButton();
+  if (startButton && !getQuizProgress() && !onSubmitScreen()) {
+    await robustClick(startButton, () => !!getQuizProgress());
+    await waitFor(() => !!getQuizProgress(), 10000, 100);
+  }
+  if (isStopRequested()) return { text: 'Stopped by user.', stopped: true };
+  if (!getQuizProgress() && !onSubmitScreen()) {
+    return { text: `couldn't start the quiz`, error: true };
+  }
+
+  const result = await untilStopped(
+    solveQuizInFrame({
+      modelType: settings.aiProvider,
+      submitAssessment: settings.submitQuizzes,
+      onProgress: (text) => updateOverlay(`${quizName} — ${text}`),
+    })
+  );
+  if (result && result.stopped) return { text: 'Stopped by user.', stopped: true };
+  return result || { text: 'no result from the quiz solver', error: true };
+}
+
+// After a topic is walked: solve each unfinished quiz listed under it.
+// Returns one summary line per quiz.
+async function solveOutlineQuizzes(settings) {
+  const lines = [];
+  for (const quiz of getOpenQuizItemsInOutline()) {
+    if (isStopRequested()) break;
+    if (!settings.solveQuizzes || !settings.aiProvider) {
+      lines.push(`${quiz.name} (quiz — needs manual work: ${settings.solveQuizzes ? 'no AI selected' : 'quiz solving is off'})`);
+      continue;
+    }
+    updateOverlay(`Opening ${quiz.name}…`);
+    const prefix = (quiz.name.match(/^\d+(?:\.\d+)+/) || [quiz.name])[0];
+    await robustClick(quiz.element, () => document.title.includes(prefix));
+    if (!(await waitFor(() => document.title.includes(prefix), 8000, 100))) {
+      if (!isStopRequested()) lines.push(`${quiz.name} (quiz — couldn't open it)`);
+      continue;
+    }
+    const result = await solveQuizHere(quiz.name, settings);
+    if (result.stopped) break;
+    lines.push(`${quiz.name}: ${result.text}`);
+  }
+  return lines;
 }
 
 async function walkTopicSections(options = {}) {
   const skipped = [];
-  let clickResources = options.clickResources;
-  if (clickResources === undefined) {
-    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync) {
-      const { walkClickResources = false } = await chrome.storage.sync.get({ walkClickResources: false });
-      clickResources = Boolean(walkClickResources);
-    } else {
-      clickResources = false;
-    }
-  }
+  const needsStored =
+    options.clickResources === undefined || options.answerSurveys === undefined || options.aiProvider === undefined;
+  const stored = needsStored ? await getWalkerSettings() : {};
+  const clickResources = options.clickResources !== undefined ? options.clickResources : stored.clickResources;
+  const answerSurveys = options.answerSurveys !== undefined ? options.answerSurveys : stored.answerSurveys;
+  const aiProvider = options.aiProvider !== undefined ? options.aiProvider : stored.aiProvider;
 
   const iframe = getContentIframe();
   if (!iframe) {
     throw new Error("Couldn't find the course content iframe.");
   }
   const contentDoc = iframe.contentDocument;
+  armWalkLinkGuard(contentDoc, clickResources);
+  armWalkLinkGuard(document, clickResources);
 
   // The iframe may still be loading right after openTopic(), or a topic may
   // render no headings at all — give it a grace period before concluding
@@ -2703,61 +3600,108 @@ async function walkTopicSections(options = {}) {
 
     const sectionName = getHeadingText(nextIncomplete) || nextIncomplete.textContent.trim().replace(/^(Incomplete|Incompleto)\s*/i, '');
     const section = getSectionContainerForHeading(nextIncomplete);
+    const scopeRoot = getSectionScopeRoot(nextIncomplete);
+    const readScope = scopeRoot && !section.includes(scopeRoot) ? [...section, scopeRoot] : section;
+    // For a block heading ("Skills Check", "Lab Survey"), judge and handle the
+    // whole block. Confirmed live (Ethical Hacker 3.2.10): the section finder
+    // returned only the heading area, so a fill-in-the-blanks Skills Check
+    // was treated as plain reading and never answered.
+    const workSection =
+      scopeRoot && (scopeRoot.tagName || '').toLowerCase() === 'block-view' && !section.includes(scopeRoot)
+        ? [scopeRoot]
+        : section;
 
-    if (isGradedQuizSection(sectionName, section)) {
-      return { skipped, reachedQuiz: true, quizName: sectionName, stopped: false };
-    }
-
-    const kind = classifySection(sectionName, section);
-
-    // Videos are skipped outright rather than played at 4x and waited on —
-    // confirmed live this was the walker's main slowdown/hang: real lecture
-    // videos can run several minutes even at 4x, and the "ended" event some
-    // Netacad video players fire is unreliable, leaving handleVideoSection
-    // sitting on its full timeout with the outer loop (and the page's own
-    // scroll) stalled behind it. No completion tracking is lost that
-    // wouldn't already need a fixed play-through anyway — it's just
-    // surfaced as "needs manual review" immediately instead.
-    if (kind === 'video') {
-      skipped.push(`${sectionName} (video — skipped)`);
-      nextIncomplete.dataset.aiWalkerSkipped = 'true';
-      continue;
+    // Per-lab "Lab Survey" sections (confirmed live on Ethical Hacker, one
+    // after every lab) are ungraded feedback forms rated Strongly Disagree to
+    // Strongly Agree. They are not a graded quiz: treating them as one
+    // (isGradedQuizSection matches survey names) abandoned the rest of the
+    // topic. By default they are skipped; with the opt-in "answer lab
+    // surveys" setting every rating gets the middle (neutral) option.
+    let kind;
+    if (isSurveyName(sectionName)) {
+      if (!answerSurveys) {
+        skipped.push(`${sectionName} (survey — skipped)`);
+        nextIncomplete.dataset.aiWalkerSkipped = 'true';
+        continue;
+      }
+      kind = 'survey';
+    } else {
+      if (isGradedQuizSection(sectionName, workSection)) {
+        return { skipped, reachedQuiz: true, quizName: sectionName, stopped: false };
+      }
+      kind = classifySection(sectionName, workSection);
     }
 
     if (kind === 'resource' && !clickResources) {
-      skipped.push(`${sectionName} (resource — skipped)`);
-      nextIncomplete.dataset.aiWalkerSkipped = 'true';
+      // Confirmed live (Ethical Hacker 3.1.5, 3.2.2, 3.2.4): long reading
+      // sections that merely cite reference links (nmap.org, GitHub, opened
+      // with target="_blank") are classified as "resource". Skipping them
+      // outright left them unread. Read the section without clicking any of
+      // its links; only if that doesn't complete it is it left for review.
+      await handleReadingSection(readScope);
+      await closeOpenPopups(contentDoc);
+      await waitFor(() => !nextIncomplete.classList.contains('is-incomplete'), 3000, 50);
+      if (nextIncomplete.classList.contains('is-incomplete')) {
+        skipped.push(`${sectionName} (resource — skipped)`);
+        nextIncomplete.dataset.aiWalkerSkipped = 'true';
+      }
       continue;
     }
 
     let handled = false;
-    if (kind === 'selfCheck') {
-      handled = await handleSelfCheckSection(section);
+    if (kind === 'survey') {
+      handled = await handleSurveySection(workSection);
+    } else if (kind === 'video') {
+      handled = await handleVideoSection(workSection);
+    } else if (kind === 'tableDropdown') {
+      handled = await handleTableDropdownSection(workSection, aiProvider);
+    } else if (kind === 'selfCheck') {
+      handled = await handleSelfCheckSection(workSection);
     } else if (kind === 'matching') {
-      handled = await handleMatchingSection(section);
+      handled = await handleMatchingSection(workSection);
     } else if (kind === 'lineMatching') {
-      handled = await handleLineMatchingSection(section);
+      handled = await handleLineMatchingSection(workSection);
     } else if (kind === 'hotgraphic') {
-      handled = await handleHotgraphicSection(section);
+      handled = await handleHotgraphicSection(workSection);
     } else if (kind === 'narrative') {
-      handled = await handleNarrativeSection(section);
+      handled = await handleNarrativeSection(workSection);
     } else if (kind === 'flipcard') {
-      handled = await handleFlipcardSection(section);
+      handled = await handleFlipcardSection(workSection);
     } else if (kind === 'clickToReveal') {
-      handled = await handleClickToRevealSection(section);
+      handled = await handleClickToRevealSection(workSection);
     } else if (kind === 'resource') {
-      handled = await handleResourceSection(section);
+      handled = await handleResourceSection(workSection);
+      await handleReadingSection(readScope);
     } else if (kind === 'reading') {
-      handled = await handleReadingSection(section);
+      handled = await handleReadingSection(readScope);
     }
+    // Whatever kind the heading was classified as, its block or article can
+    // also hold parts that only need to be seen or opened. Confirmed live:
+    // labs (which also contain the Skills Check questions) were handled as
+    // self-checks, so their lab launcher was never opened; 3.3.7's image was
+    // never shown. Read what's still incomplete.
+    if (kind !== 'reading' && kind !== 'survey' && nextIncomplete.classList.contains('is-incomplete') && !isStopRequested()) {
+      await handleReadingSection(readScope);
+      handled = true;
+    }
+    await closeOpenPopups(contentDoc);
 
     // Give Netacad's own async completion tracking a grace period to flip
     // the class before concluding the section is still incomplete. Poll
     // faster than the default 200ms so a quick flip doesn't sit waiting.
     await waitFor(() => !nextIncomplete.classList.contains('is-incomplete'), 3000, 50);
+    // Feedback popups ("That's Correct!" with "Close popup") can open a moment
+    // after a submit, i.e. after the close above; close those too.
+    await closeOpenPopups(contentDoc);
     const stillIncomplete = nextIncomplete.classList.contains('is-incomplete');
     if (!handled || stillIncomplete) {
-      skipped.push(sectionName);
+      // The topic's own title heading ("3.1. Performing Passive
+      // Reconnaissance", note the "N.N." form) only completes once every
+      // section under it does, so it stays incomplete whenever anything
+      // else was skipped. Listing it for review is just noise.
+      if (!/^\d+\.\d+\.\s/.test(sectionName)) {
+        skipped.push(sectionName);
+      }
       nextIncomplete.dataset.aiWalkerSkipped = 'true';
     }
   }
@@ -2771,6 +3715,7 @@ async function startModuleWalk() {
   moduleWalkState.stopRequested = false;
 
   createOverlay(document);
+  setBackgroundWalkGuard(true);
   // The walker button lives in the content iframe's own document (see
   // checkForCourseContent), not the top document this function runs in.
   const walkerIframe = getContentIframe();
@@ -2781,6 +3726,7 @@ async function startModuleWalk() {
   }
 
   const allSkipped = [];
+  const quizResults = [];
   let processedCount = 0;
 
   try {
@@ -2798,10 +3744,7 @@ async function startModuleWalk() {
       return;
     }
 
-    const { walkClickResources = false } =
-      typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync
-        ? await chrome.storage.sync.get({ walkClickResources: false })
-        : { walkClickResources: false };
+    const walkerSettings = await getWalkerSettings();
 
     for (let i = 0; i < topics.length; i++) {
       const topic = topics[i];
@@ -2813,7 +3756,7 @@ async function startModuleWalk() {
       updateOverlay(`Auto-Complete Module — ${topic.name} (${processedCount + 1}/${topics.length})`);
       await openTopic(topic);
 
-      const result = await walkTopicSections({ clickResources: Boolean(walkClickResources) });
+      const result = await walkTopicSections(walkerSettings);
       if (result.notLoaded) {
         // Content never loaded for this topic (iframe still loading, or a
         // topic that renders no headings) — flag it for manual review
@@ -2822,6 +3765,15 @@ async function startModuleWalk() {
         continue;
       }
       allSkipped.push(...result.skipped);
+
+      if (result.reachedQuiz && walkerSettings.solveQuizzes && walkerSettings.aiProvider) {
+        // The quiz is on this topic's own page: solve it here.
+        const quizResult = await solveQuizHere(result.quizName, walkerSettings);
+        if (quizResult.stopped) return;
+        quizResults.push(`${result.quizName}: ${quizResult.text}`);
+        processedCount++;
+        continue;
+      }
 
       if (result.reachedQuiz) {
         // Confirmed live: per-SECTION quizzes ("N.N.NN SECTION QUIZ") are
@@ -2847,19 +3799,34 @@ async function startModuleWalk() {
         return;
       }
 
+      // Quizzes listed under this topic in the outline (e.g. "3.5.3 Quiz")
+      // open on their own page, which walking the topic never visits.
+      quizResults.push(...(await solveOutlineQuizzes(walkerSettings)));
+      if (moduleWalkState.stopRequested) return;
+
       processedCount++;
     }
 
+    const quizText = quizResults.length > 0 ? ` Quizzes: ${quizResults.join('; ')}.` : '';
     const summary =
       allSkipped.length > 0
-        ? `Done — ${processedCount}/${topics.length} completed, ${allSkipped.length} need manual review (${allSkipped.join(', ')})`
-        : `Done — ${processedCount}/${topics.length} completed.`;
-    removeOverlayAfterDelay(summary);
+        ? `Done — ${processedCount}/${topics.length} completed, ${allSkipped.length} need manual review (${allSkipped.join(', ')}).${quizText}`
+        : `Done — ${processedCount}/${topics.length} completed.${quizText}`;
+    removeOverlayAfterDelay(summary, quizResults.length > 0 ? 15000 : 4000);
   } catch (error) {
-    console.error('❌ Module walk error:', error);
-    removeOverlayAfterDelay('Error: ' + error.message);
+    if (moduleWalkState.stopRequested) {
+      // Stopping makes pending waits give up, which can surface as an error
+      // (e.g. "Couldn't navigate"); the overlay already says Stopped.
+      console.log('Module walk stopped by user.');
+    } else {
+      console.error('❌ Module walk error:', error);
+      removeOverlayAfterDelay('Error: ' + error.message);
+    }
   } finally {
+    disarmWalkLinkGuard();
+    setBackgroundWalkGuard(false);
     moduleWalkState.running = false;
+    moduleWalkState.stopRequested = false;
     if (walkerButton) {
       walkerButton.innerHTML = ICON_WALKER;
       walkerButton.title = 'Auto-Complete Module';

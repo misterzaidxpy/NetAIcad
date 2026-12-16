@@ -90,6 +90,7 @@ function makeElement({
   };
 
   Object.defineProperty(el, 'textContent', {
+    configurable: true,
     get() {
       if (this.children.length === 0) return textContent;
       return textContent + this.children.map((c) => c.textContent).join('');
@@ -608,7 +609,7 @@ test('classifySection detects Packet Tracer download resource sections as "resou
   assert.equal(ctx.getResourceTriggersInSection(section).length, 2);
 });
 
-test('classifySection classifies <media-view>/<video> as "video" and walkTopicSections skips video sections', async () => {
+test('classifySection classifies <media-view>/<video> as "video"', async () => {
   const videoEl = makeElement({ tagName: 'VIDEO' });
   videoEl.play = () => {
     throw new Error('video.play should not be called when skipping video sections');
@@ -631,9 +632,6 @@ test('classifySection classifies <media-view>/<video> as "video" and walkTopicSe
   const ctx = loadContentContext({ topDoc });
 
   assert.equal(ctx.classifySection('1.2.3 Vídeo - Demonstração', [jsHeading, mediaContainer]), 'video');
-  const result = await ctx.walkTopicSections();
-  assert.deepEqual([...result.skipped], ['1.2.3 Vídeo - Demonstração (video — skipped)']);
-  assert.equal(jsHeading.dataset.aiWalkerSkipped, 'true');
 });
 
 test('walkTopicSections skips resource sections by default and clicks only when opt-in is enabled', async () => {
@@ -1033,4 +1031,801 @@ test('classifySection and handleLineMatchingSection pair categories with options
   const handled = await ctx.handleLineMatchingSection([view]);
   assert.equal(handled, true);
   assert.deepEqual(clicks, ['cat1', 'opt1', 'cat2', 'opt2', 'submit']);
+});
+
+// --- Module walker regressions found live on the Ethical Hacker course ---
+
+function buildWalkerIframe(blocks) {
+  const iframeDoc = makeDoc({ bodyChildren: blocks });
+  const courseIframe = makeElement({
+    tagName: 'IFRAME',
+    attrs: { title: 'Course content', src: '/authoring-resources/index.html' },
+  });
+  courseIframe.contentDocument = iframeDoc;
+  const topDoc = makeDoc({ bodyChildren: [courseIframe] });
+  return { ctx: loadContentContext({ topDoc }), iframeDoc, topDoc };
+}
+
+test('walkTopicSections skips a per-lab "Lab Survey" section and keeps walking the topic', async () => {
+  const surveyHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Lab Survey' });
+  const surveyRadio = makeElement({ tagName: 'INPUT', type: 'radio', name: 'survey-q1' });
+  surveyRadio.click = () => {
+    throw new Error('the walker must never answer a survey');
+  };
+  const surveyBody = makeElement({ tagName: 'DIV', className: 'survey-body', children: [surveyRadio], textContent: 'How useful was this lab?' });
+
+  const readingHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.1.5 DNS Lookups' });
+  const readingBody = makeElement({ tagName: 'P', textContent: 'DNS lookups reveal hosts and mail servers.' });
+  readingBody.scrollIntoView = () => readingHeading.classList.remove('is-incomplete');
+
+  const { ctx } = buildWalkerIframe([
+    makeElement({ tagName: 'DIV', className: 'block', children: [surveyHeading, surveyBody] }),
+    makeElement({ tagName: 'DIV', className: 'block', children: [readingHeading, readingBody] }),
+  ]);
+
+  const result = await ctx.walkTopicSections();
+  assert.equal(result.reachedQuiz, false);
+  assert.deepEqual([...result.skipped], ['Lab Survey (survey — skipped)']);
+  assert.equal(readingHeading.classList.contains('is-incomplete'), false);
+});
+
+test('openTopic waits for a topic that takes ~1.5s to load instead of failing', async () => {
+  const iframeDoc = makeDoc({ title: 'Module 3: Info Gathering | 3.4. Analyze Scan Results' });
+  const courseIframe = makeElement({ tagName: 'IFRAME', attrs: { title: 'Course content', src: '/authoring-resources/index.html' } });
+  courseIframe.contentDocument = iframeDoc;
+  const topicButton = makeElement({ tagName: 'BUTTON', textContent: '3.5. Summary' });
+  topicButton.click = () => {
+    setTimeout(() => {
+      iframeDoc.title = 'Module 3: Info Gathering | 3.5. Summary';
+    }, 1500);
+  };
+  const topDoc = makeDoc({ bodyChildren: [courseIframe, topicButton] });
+  const ctx = loadContentContext({ topDoc });
+
+  await ctx.openTopic({ button: topicButton, number: '3.5', name: 'Summary' });
+  assert.equal(ctx.iframeShowsTopic('3.5'), true);
+});
+
+test('handleReadingSection brings each unfinished component into view until it completes', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.3.4 Types of Vulnerability Scans' });
+  const components = [1, 2, 3].map((n) =>
+    makeElement({ tagName: 'DIV', className: 'component is-full', textContent: `nmap output ${n}` })
+  );
+  // Netacad only marks a command window complete once it has been on screen
+  for (const comp of components) {
+    comp.scrollIntoView = () => {
+      setTimeout(() => {
+        comp.classList.add('is-complete');
+        if (components.every((c) => c.classList.contains('is-complete'))) heading.classList.remove('is-incomplete');
+      }, 300);
+    };
+  }
+  const content = makeElement({ tagName: 'DIV', className: 'block__container', children: components });
+
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, content] })]);
+
+  const result = await ctx.walkTopicSections();
+  assert.deepEqual([...result.skipped], []);
+  assert.equal(heading.classList.contains('is-incomplete'), false);
+});
+
+test('walkTopicSections reads a reading section that only cites reference links, without clicking them', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.2.2 Nmap Scan Types' });
+  const refLink = makeElement({ tagName: 'A', attrs: { href: 'https://nmap.org/book/man-port-specification.html', target: '_blank' }, textContent: 'nmap docs' });
+  refLink.click = () => {
+    throw new Error('reference links must not be clicked when resource clicking is off');
+  };
+  const para = makeElement({ tagName: 'P', textContent: 'A TCP connect scan completes the three-way handshake.', children: [refLink] });
+  para.scrollIntoView = () => heading.classList.remove('is-incomplete');
+
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, para] })]);
+  // Plain reference links (target="_blank") no longer make a section a "resource"
+  assert.equal(ctx.classifySection('3.2.2 Nmap Scan Types', [heading, para]), 'reading');
+
+  const result = await ctx.walkTopicSections();
+  assert.deepEqual([...result.skipped], []);
+  assert.equal(heading.classList.contains('is-incomplete'), false);
+});
+
+test('walkTopicSections does not list the topic title heading for review', async () => {
+  const topicHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.1. Performing Passive Reconnaissance' });
+  const hero = makeElement({ tagName: 'DIV', className: 'hero', textContent: 'Scroll to begin' });
+  const labHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.1.4 Lab - Using OSINT Tools' });
+  const labBody = makeElement({ tagName: 'DIV', className: 'lab-body', textContent: 'Open the Kali VM.' });
+
+  const { ctx } = buildWalkerIframe([
+    makeElement({ tagName: 'DIV', className: 'block', children: [topicHeading, hero] }),
+    makeElement({ tagName: 'DIV', className: 'block', children: [labHeading, labBody] }),
+  ]);
+
+  const result = await ctx.walkTopicSections();
+  assert.deepEqual([...result.skipped], ['3.1.4 Lab - Using OSINT Tools']);
+  assert.equal(topicHeading.dataset.aiWalkerSkipped, 'true');
+});
+
+test('walkTopicSections still stops at a final exam section after the survey check', async () => {
+  const examHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Ethical Hacker Course Final Exam' });
+  const examBody = makeElement({ tagName: 'DIV', className: 'exam-intro', textContent: 'You have 120 minutes.' });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [examHeading, examBody] })]);
+
+  const result = await ctx.walkTopicSections();
+  assert.equal(result.reachedQuiz, true);
+  assert.equal(result.quizName, 'Ethical Hacker Course Final Exam');
+});
+
+test('handleReadingSection stops stepping through components once Stop is pressed', async () => {
+  const visited = [];
+  const components = [1, 2, 3, 4].map((n) => {
+    const comp = makeElement({ tagName: 'DIV', className: 'component is-full', textContent: `part ${n}` });
+    comp.scrollIntoView = () => visited.push(n);
+    return comp;
+  });
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.2.4 Types of Enumeration' });
+  const content = makeElement({ tagName: 'DIV', className: 'block__container', children: components });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, content] })]);
+
+  // Components never complete on their own here, so each waits its full 2s;
+  // press Stop while the first one is waiting.
+  setTimeout(() => ctx.stopModuleWalk(), 500);
+  await ctx.handleReadingSection([heading, content]);
+  assert.deepEqual(visited, [1]);
+});
+
+test('getLineMatchingPairs keeps only the clickable object-matching items, not their wrappers and text nodes', () => {
+  function item(side, n) {
+    const button = makeElement({
+      tagName: 'BUTTON',
+      className: `base objectMatching-${side}-item`,
+      children: [
+        makeElement({
+          tagName: 'DIV',
+          className: `objectMatching-${side}-item-inner`,
+          children: [
+            makeElement({ tagName: 'DIV', className: `${side}-item-text`, textContent: `${side} ${n}` }),
+            makeElement({ tagName: 'DIV', className: `${side}-item-number`, textContent: String(n) }),
+          ],
+        }),
+      ],
+    });
+    return makeElement({ tagName: 'DIV', className: `objectMatching-${side}-item-container item`, children: [button] });
+  }
+  const categories = [1, 2, 3, 4].map((n) => item('category', n));
+  const options = [1, 2, 3, 4].map((n) => item('option', n));
+  const widget = makeElement({ tagName: 'OBJECT-MATCHING-VIEW', children: [...categories, ...options] });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [widget] })]);
+
+  const pairs = ctx.getLineMatchingPairs([widget]);
+  assert.deepEqual([...pairs.left].map((b) => b.tagName), ['BUTTON', 'BUTTON', 'BUTTON', 'BUTTON']);
+  assert.deepEqual([...pairs.left].map((b) => b.textContent), ['category 11', 'category 22', 'category 33', 'category 44']);
+  assert.deepEqual([...pairs.right].map((b) => b.textContent), ['option 11', 'option 22', 'option 33', 'option 44']);
+});
+
+// --- Automating more section types (videos, Skills Check, Lab Survey) ---
+
+function addChild(parent, child) {
+  child.parentNode = parent;
+  child.parentElement = parent;
+  child.ownerDocument = parent.ownerDocument;
+  parent.children.push(child);
+  parent.childNodes.push(child);
+}
+
+test('walkTopicSections plays a video from its last seconds to a real end instead of skipping it', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Video Demonstration' });
+  const playButton = makeElement({ tagName: 'BUTTON', className: 'vjs-big-play-button', attrs: { 'aria-label': 'Play Video' } });
+  const mediaView = makeElement({ tagName: 'MEDIA-VIEW', textContent: 'Nmap scan demo', children: [playButton] });
+  let video = null;
+  playButton.click = () => {
+    // The player only creates its <video> once Play is pressed
+    video = makeElement({ tagName: 'VIDEO' });
+    Object.assign(video, { duration: 497.6, currentTime: 0, muted: false, ended: false, paused: true });
+    video.play = async () => {
+      video.paused = false;
+      if (video.currentTime >= video.duration - 5) {
+        setTimeout(() => {
+          video.currentTime = video.duration;
+          video.ended = true;
+          heading.classList.remove('is-incomplete');
+        }, 200);
+      }
+    };
+    addChild(mediaView, video);
+  };
+
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, mediaView] })]);
+  const result = await ctx.walkTopicSections();
+
+  assert.deepEqual([...result.skipped], []);
+  assert.equal(heading.classList.contains('is-incomplete'), false);
+  assert.equal(video.muted, true);
+  assert.equal(video.ended, true);
+});
+
+function buildTableDropdownSection() {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Skills Check' });
+  const body = makeElement({
+    tagName: 'DIV',
+    className: 'component__body-inner',
+    textContent: 'Construct the nmap command that created the output below. 8888/tcp open http nginx 1.18.0',
+  });
+  const clicked = [];
+  const slotOptions = [['-O', '-sV'], ['10.6.6.11', '10.6.6.23']];
+  const slots = slotOptions.map((opts) => {
+    const btn = makeElement({ tagName: 'BUTTON', className: 'dropdown__btn js-dropdown-btn', textContent: 'Select' });
+    const items = opts.map((o) => {
+      const li = makeElement({ tagName: 'LI', className: 'dropdown__item js-dropdown-list-item', attrs: { role: 'option' }, textContent: o });
+      li.click = () => {
+        clicked.push(o);
+        btn.label = o;
+      };
+      return li;
+    });
+    Object.defineProperty(btn, 'textContent', { get() { return this.label || 'Select'; } });
+    return makeElement({ tagName: 'TABLE-DROPDOWN-OPTIONS-VIEW', children: [btn, ...items] });
+  });
+  const submit = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Submit' });
+  Object.defineProperty(submit, 'disabled', {
+    get() { return this.submitted || slots.some((s) => s.children[0].textContent === 'Select'); },
+  });
+  submit.click = () => {
+    submit.submitted = true;
+    heading.classList.remove('is-incomplete');
+  };
+  const view = makeElement({ tagName: 'TABLE-DROPDOWN-VIEW', children: [body, ...slots, submit] });
+  return { heading, view, clicked, submit };
+}
+
+test('walkTopicSections answers a Skills Check table dropdown with the selected AI provider', async () => {
+  const { heading, view, clicked, submit } = buildTableDropdownSection();
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, view] })]);
+  const sent = [];
+  ctx.chrome.runtime.sendMessage = async (msg) => {
+    sent.push(msg);
+    return { success: true, rowAnswers: [{ index: 0, option: '-sV' }, { index: 1, option: '10.6.6.11' }] };
+  };
+
+  assert.equal(ctx.classifySection('Skills Check', [heading, view]), 'tableDropdown');
+  const result = await ctx.walkTopicSections({ aiProvider: 'gemini' });
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].modelType, 'gemini');
+  assert.equal(sent[0].isMatching, true);
+  assert.match(sent[0].rows[0].prompt, /Construct the nmap command/);
+  assert.deepEqual([...sent[0].rows[1].options], ['10.6.6.11', '10.6.6.23']);
+  assert.deepEqual(clicked, ['-sV', '10.6.6.11']);
+  assert.equal(submit.submitted, true);
+  assert.deepEqual([...result.skipped], []);
+});
+
+test('walkTopicSections answers a Skills Check without AI by guessing the first options', async () => {
+  // No AI: guess, then (on the real page) "Show correct answer" fixes it
+  const { heading, view, clicked, submit } = buildTableDropdownSection();
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, view] })]);
+  ctx.chrome.runtime.sendMessage = async (msg) => {
+    if (msg.action === 'getAnswer') throw new Error('no AI call expected without a provider');
+    return { success: true };
+  };
+
+  const result = await ctx.walkTopicSections({ aiProvider: null });
+  assert.deepEqual(clicked, ['-O', '10.6.6.11']);
+  assert.equal(submit.submitted, true);
+  assert.deepEqual([...result.skipped], []);
+});
+
+function buildLikertSurvey() {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Lab Survey' });
+  const ratings = ['Strongly Disagree', 'Disagree', 'Neutral', 'Agree', 'Strongly Agree'];
+  const picked = [];
+  const rows = [0, 1].map(() => {
+    const btn = makeElement({ tagName: 'BUTTON', className: 'dropdown__btn js-dropdown-btn', textContent: 'Select' });
+    Object.defineProperty(btn, 'textContent', { get() { return this.label || 'Select'; } });
+    const items = ratings.map((r) => {
+      const li = makeElement({ tagName: 'LI', className: 'dropdown__item js-dropdown-list-item', attrs: { role: 'option' }, textContent: r });
+      li.click = () => {
+        picked.push(r);
+        btn.label = r;
+      };
+      return li;
+    });
+    return makeElement({ tagName: 'MATCHING-DROPDOWN-VIEW', children: [btn, ...items] });
+  });
+  const submit = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Submit' });
+  submit.click = () => {
+    submit.submitted = true;
+    heading.classList.remove('is-incomplete');
+  };
+  const widget = makeElement({ tagName: 'DIV', className: 'matching__widget', children: [...rows, submit] });
+  return { heading, widget, picked, submit };
+}
+
+test('walkTopicSections answers a Lab Survey with the neutral rating only when the setting is on', async () => {
+  const off = buildLikertSurvey();
+  const offRun = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [off.heading, off.widget] })]);
+  const offResult = await offRun.ctx.walkTopicSections({ answerSurveys: false });
+  assert.deepEqual(off.picked, []);
+  assert.deepEqual([...offResult.skipped], ['Lab Survey (survey — skipped)']);
+
+  const on = buildLikertSurvey();
+  const onRun = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [on.heading, on.widget] })]);
+  const onResult = await onRun.ctx.walkTopicSections({ answerSurveys: true });
+  assert.deepEqual(on.picked, ['Neutral', 'Neutral']);
+  assert.equal(on.submit.submitted, true);
+  assert.deepEqual([...onResult.skipped], []);
+});
+
+// --- Stop must take effect on the spot ---
+
+test('waitFor returns at once when Stop is pressed instead of running out its timer', async () => {
+  const { ctx } = buildWalkerIframe([]);
+  const started = Date.now();
+  setTimeout(() => ctx.stopModuleWalk(), 50);
+  const result = await ctx.waitFor(() => false, 5000, 200);
+  assert.equal(result, false);
+  assert.ok(Date.now() - started < 300, `waitFor took ${Date.now() - started}ms after Stop`);
+});
+
+test('Stop during a video ends the walk immediately and pauses the video', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Video Demonstration' });
+  const video = makeElement({ tagName: 'VIDEO' });
+  let paused = false;
+  Object.assign(video, { duration: 600, currentTime: 0, muted: false, ended: false });
+  video.play = async () => {}; // never reaches its end on its own
+  video.pause = () => { paused = true; };
+  const mediaView = makeElement({ tagName: 'MEDIA-VIEW', textContent: 'Lecture', children: [video] });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, mediaView] })]);
+
+  const started = Date.now();
+  setTimeout(() => ctx.stopModuleWalk(), 300);
+  const result = await ctx.walkTopicSections({ clickResources: false, answerSurveys: false, aiProvider: null });
+  assert.equal(result.stopped, true);
+  assert.ok(Date.now() - started < 800, `walk took ${Date.now() - started}ms after Stop`);
+  assert.equal(paused, true);
+});
+
+test('Stop while waiting for an AI answer does not apply the late answer', async () => {
+  const { heading, view, clicked } = buildTableDropdownSection();
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, view] })]);
+  ctx.chrome.runtime.sendMessage = () =>
+    new Promise((resolve) => setTimeout(() => resolve({ success: true, rowAnswers: [{ index: 0, option: '-sV' }] }), 1500));
+
+  const started = Date.now();
+  setTimeout(() => ctx.stopModuleWalk(), 200);
+  const result = await ctx.walkTopicSections({ clickResources: false, answerSurveys: false, aiProvider: 'gemini' });
+  assert.equal(result.stopped, true);
+  assert.ok(Date.now() - started < 700, `walk took ${Date.now() - started}ms after Stop`);
+  await new Promise((r) => setTimeout(r, 1600));
+  assert.deepEqual(clicked, []);
+});
+
+// --- Walker + quiz solver ---
+
+test('getOpenQuizItemsInOutline lists unfinished module quizzes only, never final exams or surveys', () => {
+  function treeItem(text, status) {
+    return makeElement({
+      tagName: 'A',
+      attrs: { role: 'treeitem' },
+      textContent: text,
+      children: [makeElement({ tagName: 'IMG', attrs: { alt: status } })],
+    });
+  }
+  const topDoc = makeDoc({
+    bodyChildren: [
+      treeItem('3.5.1 What Did I Learn in this Module?', 'completed'),
+      treeItem('3.5.3 Quiz - Information Gathering and Vulnerability Scanning', 'in progress'),
+      treeItem('2.4.3 Quiz - Planning and Scoping', 'completed'),
+      treeItem('Ethical Hacker Course Final Exam', 'not started'),
+      treeItem('End of Course Survey', 'not started'),
+    ],
+  });
+  topDoc.querySelectorAll = (sel) => (sel === 'a[role="treeitem"]' ? queryAll(topDoc.body, 'a[role="treeitem"]') : queryAll(topDoc.body, sel));
+  const ctx = loadContentContext({ topDoc });
+
+  const quizzes = ctx.getOpenQuizItemsInOutline();
+  assert.deepEqual([...quizzes].map((q) => q.name), ['3.5.3 Quiz - Information Gathering and Vulnerability Scanning']);
+});
+
+test('solveQuizHere presses Start and hands the quiz to the course-frame solver with the walker settings', async () => {
+  const startButton = makeElement({ tagName: 'BUTTON', textContent: 'Start' });
+  const startScreen = makeElement({ tagName: 'ADAPTIVE-START-SCREEN-VIEW', children: [startButton] });
+  const iframeDoc = makeDoc({ title: 'Module 3 | 3.5. Summary', bodyChildren: [startScreen] });
+  iframeDoc.defaultView = { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) };
+  startButton.click = () => {
+    const label = makeElement({ tagName: 'DIV', className: 'question-label', textContent: '1 of 25 Questions' });
+    const toolbar = makeElement({ tagName: 'ASSESSMENT-TOOLBAR-VIEW', children: [label] });
+    toolbar.ownerDocument = iframeDoc;
+    toolbar.parentNode = iframeDoc.body;
+    iframeDoc.body.children.push(toolbar);
+  };
+  const courseIframe = makeElement({ tagName: 'IFRAME', attrs: { title: 'Course content', src: '/authoring-resources/index.html' } });
+  courseIframe.contentDocument = iframeDoc;
+  const ctx = loadContentContext({ topDoc: makeDoc({ bodyChildren: [courseIframe] }) });
+
+  const calls = [];
+  ctx.solveQuizInFrame = async (opts) => {
+    calls.push(opts);
+    return { text: 'Done — solved 25 of 25 question(s). Review and submit your assessment.', finished: true };
+  };
+
+  const result = await ctx.solveQuizHere('3.5.3 Quiz', { aiProvider: 'gemini', submitQuizzes: false });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].modelType, 'gemini');
+  assert.equal(calls[0].submitAssessment, false);
+  assert.match(result.text, /solved 25 of 25/);
+});
+
+test('solveOutlineQuizzes leaves quizzes for manual work when no AI is selected', async () => {
+  const quizLink = makeElement({
+    tagName: 'A',
+    attrs: { role: 'treeitem' },
+    textContent: '3.5.3 Quiz - Information Gathering',
+    children: [makeElement({ tagName: 'IMG', attrs: { alt: 'not started' } })],
+  });
+  quizLink.click = () => {
+    throw new Error('the quiz must not be opened without an AI');
+  };
+  const topDoc = makeDoc({ bodyChildren: [quizLink] });
+  const ctx = loadContentContext({ topDoc });
+
+  const lines = await ctx.solveOutlineQuizzes({ solveQuizzes: true, aiProvider: null, submitQuizzes: false });
+  assert.deepEqual([...lines], ['3.5.3 Quiz - Information Gathering (quiz — needs manual work: no AI selected)']);
+});
+
+// --- Section scope, popups ---
+
+test('getSectionScopeRoot finds the block for block headings and the article for title headings', () => {
+  const titleHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.2.2 Nmap Scan Types' });
+  const blockHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Skills Check' });
+  const block = makeElement({ tagName: 'BLOCK-VIEW', children: [blockHeading, makeElement({ tagName: 'DIV', className: 'component is-full' })] });
+  const header = makeElement({ tagName: 'DIV', className: 'article__header', children: [titleHeading] });
+  const article = makeElement({ tagName: 'ARTICLE-VIEW', children: [header, block] });
+  const { ctx } = buildWalkerIframe([article]);
+
+  assert.equal(ctx.getSectionScopeRoot(titleHeading), article);
+  assert.equal(ctx.getSectionScopeRoot(blockHeading), block);
+});
+
+test('walkTopicSections reads every part of the article when the heading is the article title', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.2.2 Nmap Scan Types' });
+  const header = makeElement({ tagName: 'DIV', className: 'article__header', textContent: 'Nmap Scan Types', children: [heading] });
+  const parts = [1, 2, 3, 4].map((n) => makeElement({ tagName: 'DIV', className: 'component is-full', textContent: `scan type ${n}` }));
+  for (const part of parts) {
+    part.scrollIntoView = () => {
+      part.classList.add('is-complete');
+      if (parts.every((p) => p.classList.contains('is-complete'))) heading.classList.remove('is-incomplete');
+    };
+  }
+  const blocks = makeElement({ tagName: 'DIV', className: 'article__inner', children: parts });
+  const article = makeElement({ tagName: 'ARTICLE-VIEW', children: [makeElement({ tagName: 'DIV', className: 'wrap', children: [header] }), blocks] });
+  const { ctx } = buildWalkerIframe([article]);
+
+  const result = await ctx.walkTopicSections({ clickResources: false, answerSurveys: false, aiProvider: null });
+  assert.deepEqual([...result.skipped], []);
+  assert.equal(heading.classList.contains('is-incomplete'), false);
+});
+
+test('closeOpenPopups closes a visible dialog by its close button', async () => {
+  let closed = 0;
+  const closeBtn = makeElement({ tagName: 'BUTTON', attrs: { 'aria-label': 'Close' } });
+  closeBtn.click = () => { closed++; dialog.className = 'is-closed'; dialog._computedStyle = { display: 'none', visibility: 'hidden', opacity: '0' }; };
+  const dialog = makeElement({ tagName: 'DIV', attrs: { role: 'dialog' }, children: [makeElement({ tagName: 'P', textContent: 'Lab info' }), closeBtn] });
+  const { ctx, iframeDoc } = buildWalkerIframe([dialog]);
+  iframeDoc.defaultView = { getComputedStyle: (el) => el._computedStyle || { display: 'block', visibility: 'visible', opacity: '1' } };
+
+  await ctx.closeOpenPopups(iframeDoc);
+  assert.equal(closed, 1);
+});
+
+test('openTopic clicks again after a full wait when the page moved but the course frame did not', async () => {
+  const iframeDoc = makeDoc({ title: 'Module 3 | 3.4. Analyze Scan Results' });
+  const courseIframe = makeElement({ tagName: 'IFRAME', attrs: { title: 'Course content', src: '/authoring-resources/index.html' } });
+  courseIframe.contentDocument = iframeDoc;
+  const topicButton = makeElement({ tagName: 'BUTTON', textContent: '3.5. Summary' });
+  const clickTimes = [];
+  const started = Date.now();
+  topicButton.click = () => {
+    clickTimes.push(Date.now() - started);
+    // Confirmed live: the first click moves the page but not the frame; a second one does
+    if (clickTimes.length === 2) iframeDoc.title = 'Module 3 | 3.5. Summary';
+  };
+  const ctx = loadContentContext({ topDoc: makeDoc({ bodyChildren: [courseIframe, topicButton] }) });
+
+  await ctx.openTopic({ button: topicButton, number: '3.5', name: 'Summary' });
+  assert.equal(clickTimes.length, 2);
+  assert.ok(clickTimes[1] >= 7500, `second click came after ${clickTimes[1]}ms; a quick re-click is what desyncs the frame`);
+});
+
+test('resource sections never click reference links, even with resource clicking on', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.1.4 Lab - Using OSINT Tools' });
+  const refLink = makeElement({ tagName: 'A', attrs: { href: 'https://kali.org', target: '_blank' }, textContent: 'kali.org' });
+  refLink.click = () => { throw new Error('reference links must never be clicked'); };
+  let downloaded = 0;
+  const pkaLink = makeElement({ tagName: 'A', attrs: { href: '/assets/lab.pka', download: '' }, textContent: 'Download lab' });
+  pkaLink.click = () => { downloaded++; heading.classList.remove('is-incomplete'); };
+  const body = makeElement({ tagName: 'P', textContent: 'Install Kali first.', children: [refLink, pkaLink] });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, body] })]);
+
+  const result = await ctx.walkTopicSections({ clickResources: true, answerSurveys: false, aiProvider: null });
+  assert.equal(downloaded, 1);
+  assert.deepEqual([...result.skipped], []);
+});
+
+test('handleReadingSection scrolls through a tall command window step by step until it completes', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.1.5 DNS Lookups' });
+  const tall = makeElement({ tagName: 'DIV', className: 'component is-full', textContent: '$ dig h4cker.org mx' });
+  tall.getBoundingClientRect = () => ({ left: 0, top: 200 - iframeDocRef.doc.documentElement.scrollTop, width: 600, height: 1400 });
+  const seen = new Set();
+  tall.scrollIntoView = () => {};
+  const content = makeElement({ tagName: 'DIV', className: 'block__container', children: [tall] });
+  const iframeDocRef = {};
+  const { ctx, iframeDoc } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, content] })]);
+  iframeDocRef.doc = iframeDoc;
+  iframeDoc.defaultView = { innerHeight: 546, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) };
+  // Each output line is tracked as it passes on screen: completes once the
+  // page has been scrolled through several positions over the box
+  let top = 0;
+  Object.defineProperty(iframeDoc.documentElement, 'scrollTop', {
+    get() { return top; },
+    set(v) {
+      top = v;
+      seen.add(Math.round(v / 100));
+      if (seen.size >= 6) tall.classList.add('is-complete');
+    },
+  });
+
+  await ctx.handleReadingSection([heading, content]);
+  assert.equal(tall.classList.contains('is-complete'), true);
+});
+
+test('handleReadingSection opens each unfinished lab launcher and closes the popup it shows', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.1.4 Lab - Using OSINT Tools' });
+  const launcherComp = makeElement({ tagName: 'DIV', className: 'component is-full', textContent: 'Lab' });
+  const launchBtn = makeElement({ tagName: 'BUTTON', textContent: 'Lab - Using OSINT Tools' });
+  const closeBtn = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action close-btn', textContent: 'Close' });
+  const popup = makeElement({ tagName: 'DIV', className: 'notify__popup', children: [closeBtn], computedStyle: { display: 'none', visibility: 'hidden', opacity: '0' } });
+  let launched = 0;
+  launchBtn.click = () => {
+    launched++;
+    launcherComp.classList.add('is-complete');
+    popup._computedStyle = { display: 'flex', visibility: 'visible', opacity: '1' };
+    closeBtn._computedStyle = { display: 'block', visibility: 'visible', opacity: '1' };
+  };
+  closeBtn.click = () => { popup._computedStyle = { display: 'none', visibility: 'hidden', opacity: '0' }; };
+  const launcher = makeElement({ tagName: 'PAGETRACER-VIEW', children: [launcherComp, launchBtn] });
+  const { ctx, iframeDoc } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, launcher] }), popup]);
+  iframeDoc.defaultView = { innerHeight: 546, getComputedStyle: (el) => el._computedStyle || { display: 'block', visibility: 'visible', opacity: '1' } };
+
+  await ctx.handleReadingSection([heading, launcher]);
+  assert.equal(launched, 1);
+  assert.equal(popup._computedStyle.display, 'none');
+
+  await ctx.handleReadingSection([heading, launcher]);
+  assert.equal(launched, 1, 'a completed launcher is not opened again');
+});
+
+test('submitFinalAssessment ticks "Yes, confirm my submission." and then presses Submit', async () => {
+  const box = makeElement({ tagName: 'INPUT', id: 'confirm-exam', type: 'checkbox' });
+  const submit = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action adaptive-assessment-submit disabled is-disabled', textContent: 'Submit' });
+  let submitted = false;
+  box.click = () => {
+    box.checked = true;
+    submit.className = 'btn-text btn__action adaptive-assessment-submit';
+  };
+  submit.click = () => {
+    if (!submit.classList.contains('is-disabled')) submitted = true;
+  };
+  const label = makeElement({ tagName: 'LABEL', textContent: 'Yes, confirm my submission.', children: [box] });
+  const finalScreen = makeElement({ tagName: 'FINALSCREEN-VIEW', textContent: 'Submit My Assessment', children: [label, submit] });
+  const doc = makeDoc({ bodyChildren: [finalScreen] });
+  const ctx = loadContentContext({ topDoc: doc });
+
+  assert.equal(await ctx.submitFinalAssessment(), true);
+  assert.equal(box.checked, true);
+  assert.equal(submitted, true);
+});
+
+test('isOnQuizSubmissionScreen ignores the final screen while it sits off-screen in the quiz carousel', () => {
+  function build(finalLeft, showLabel) {
+    const label = makeElement({ tagName: 'DIV', className: 'question-label', textContent: '1 of 25 Questions' });
+    const toolbar = makeElement({ tagName: 'ASSESSMENT-TOOLBAR-VIEW', children: showLabel ? [label] : [] });
+    const heading = makeElement({ tagName: 'H2', textContent: 'Submit My Assessment' });
+    const finalScreen = makeElement({ tagName: 'FINALSCREEN-VIEW', children: [heading] });
+    finalScreen.getBoundingClientRect = () => ({ left: finalLeft, top: 116, width: 1024, height: 342, right: finalLeft + 1024, bottom: 458 });
+    heading.getBoundingClientRect = () => ({ left: finalLeft + 300, top: 150, width: 300, height: 30, right: finalLeft + 600, bottom: 180 });
+    const doc = makeDoc({ bodyChildren: [toolbar, finalScreen] });
+    doc.defaultView = { innerWidth: 1138, innerHeight: 546, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) };
+    const ctx = loadContentContext({ topDoc: doc });
+    return ctx.isOnQuizSubmissionScreen(doc);
+  }
+  // Confirmed live on Ethical Hacker 3.5.3: on question 1 the final screen is
+  // mounted ~28000px to the right and the question counter is showing
+  assert.equal(build(28293, true), false);
+  assert.equal(build(53, false), true);
+});
+
+function buildObjectMatching({ alreadySubmittedWrong = false } = {}) {
+  // Confirmed live (Ethical Hacker 3.3.5): categories A-F and descriptions;
+  // a wrong submit leaves the part incomplete, and "Show correct answer"
+  // then shows each description's correct letter.
+  const truth = { 'shows only network services': 'D', 'tests compliance': 'A', 'finds live hosts': 'B', 'uses credentials': 'C' };
+  const letters = ['A', 'B', 'C', 'D'];
+  const comp = makeElement({ tagName: 'DIV', className: 'component is-full', textContent: 'Match each scan type' });
+  let selectedCat = null;
+  let submitted = alreadySubmittedWrong;
+  let showingAnswer = false;
+  const made = (cls, letter, text) => {
+    const numEl = makeElement({ tagName: 'DIV', className: 'category-item-number', textContent: letter });
+    const textEl = makeElement({ tagName: 'DIV', className: 'category-item-text', textContent: text });
+    const b = makeElement({ tagName: 'BUTTON', className: `base ${cls}`, children: [numEl, textEl] });
+    b.numEl = numEl;
+    return b;
+  };
+  const cats = letters.map((l, i) => made('objectMatching-category-item', l, ['compliance', 'discovery', 'authenticated', 'unauthenticated'][i]));
+  const opts = Object.keys(truth).map((t, i) => made('objectMatching-option-item', alreadySubmittedWrong ? letters[i] : '', t));
+  const textOf = (o) => o.children[1].textContent;
+  const setNum = (o, v) => { o.numEl.textContent = v; o.numEl.childNodes = [{ nodeType: 3, textContent: v }]; };
+  Object.defineProperty(opts[0].numEl, 'textContent', { configurable: true, get() { return this._v || ''; }, set(v) { this._v = v; } });
+  for (const o of opts) {
+    Object.defineProperty(o.numEl, 'textContent', { configurable: true, get() { return this._v || ''; }, set(v) { this._v = v; } });
+    o.numEl.textContent = alreadySubmittedWrong ? letters[opts.indexOf(o)] : '';
+  }
+  cats.forEach((c) => { c.click = () => { if (!submitted) selectedCat = c.children[0].textContent; }; });
+  opts.forEach((o) => { o.click = () => { if (!submitted && selectedCat) { setNum(o, selectedCat); o.numEl.textContent = selectedCat; selectedCat = null; } }; });
+  const allCorrect = () => opts.every((o) => o.numEl.textContent === truth[textOf(o)]);
+  const submit = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action js-btn-action', textContent: 'Submit' });
+  Object.defineProperty(submit, 'disabled', { get() { return submitted || opts.some((o) => !o.numEl.textContent); } });
+  submit.click = () => { submitted = true; if (allCorrect()) comp.classList.add('is-complete'); };
+  const reset = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Reset' });
+  reset.click = () => { submitted = false; showingAnswer = false; opts.forEach((o) => { o.numEl.textContent = ''; }); };
+  const show = makeElement({ tagName: 'BUTTON', className: 'btn__action show-answer-on-submit', textContent: 'Show correct answer' });
+  show.click = () => { if (submitted) { showingAnswer = true; opts.forEach((o) => { o.numEl.textContent = truth[textOf(o)]; }); } };
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.3.5 Practice - Types of Vulnerability Scans' });
+  const view = makeElement({ tagName: 'OBJECT-MATCHING-VIEW', textContent: 'Match each type of scan', children: [comp, ...cats, ...opts, submit, reset, show] });
+  return { heading, view, comp, isShowing: () => showingAnswer };
+}
+
+test('object matching: a wrong guess is fixed from "Show correct answer", then Reset, re-pair and Submit', async () => {
+  const { heading, view, comp } = buildObjectMatching();
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, view] })]);
+  await ctx.handleLineMatchingSection([heading, view]);
+  assert.equal(comp.classList.contains('is-complete'), true);
+});
+
+test('object matching left wrong by an earlier run is recovered the same way', async () => {
+  const { heading, view, comp } = buildObjectMatching({ alreadySubmittedWrong: true });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, view] })]);
+  await ctx.handleLineMatchingSection([heading, view]);
+  assert.equal(comp.classList.contains('is-complete'), true);
+});
+
+test('a lab classified as a self-check still gets its lab launcher opened by the reading pass', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '3.4.3 Lab - Investigate Vulnerability Information Sources' });
+  const part = makeElement({ tagName: 'DIV', className: 'component is-full', textContent: 'Lab' });
+  const launchBtn = makeElement({ tagName: 'BUTTON', textContent: 'Lab - Investigate' });
+  launchBtn.click = () => { part.classList.add('is-complete'); heading.classList.remove('is-incomplete'); };
+  const launcher = makeElement({ tagName: 'PAGETRACER-VIEW', children: [part, launchBtn] });
+  const mcqDone = makeElement({ tagName: 'MCQ-VIEW', textContent: 'Skills Check question', children: [makeElement({ tagName: 'DIV', className: 'component is-full is-complete' })] });
+  const article = makeElement({ tagName: 'ARTICLE-VIEW', children: [makeElement({ tagName: 'DIV', className: 'article__header', children: [heading] }), makeElement({ tagName: 'DIV', className: 'blocks', textContent: 'lab', children: [launcher, mcqDone] })] });
+  const { ctx } = buildWalkerIframe([article]);
+
+  const result = await ctx.walkTopicSections({ clickResources: false, answerSurveys: true, aiProvider: null });
+  assert.equal(part.classList.contains('is-complete'), true);
+  assert.deepEqual([...result.skipped], []);
+});
+
+test('a fill-in-the-blanks Skills Check is answered with the selected AI like the table dropdowns', async () => {
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Skills Check' });
+  const body = makeElement({ tagName: 'DIV', className: 'component__body-inner', textContent: 'What will this tcpdump statement do? sudo tcpdump -i eth0 -s 0 -w packetdump.pcap' });
+  const sentence = makeElement({ tagName: 'DIV', className: 'fillblanks__item', textContent: 'With privileges, it will capture bytes of data and save a file called packetdump.pcap to the directory.' });
+  const clicked = [];
+  const blanks = [['admin', 'guest', 'root'], ['0', '64', '262144'], ['current working', 'kali/home/']].map((opts, i) => {
+    const btn = makeElement({ tagName: 'BUTTON', className: 'dropdown__btn js-dropdown-btn', textContent: 'Please select an option' });
+    Object.defineProperty(btn, 'textContent', { get() { return this.label || 'Please select an option'; } });
+    const items = opts.map((o, j) => {
+      const li = makeElement({ tagName: 'LI', className: 'dropdown__item js-dropdown-list-item', textContent: `${o} , ${j + 1} of ${opts.length}, not selected` });
+      li.click = () => { clicked.push(o); btn.label = o; };
+      return li;
+    });
+    return makeElement({ tagName: 'DIV', className: 'fillblanks__select-container', children: [btn, ...items] });
+  });
+  const submit = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Submit' });
+  submit.click = () => { heading.classList.remove('is-incomplete'); };
+  const view = makeElement({ tagName: 'FILLBLANKS-VIEW', children: [body, sentence, ...blanks, submit] });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, view] })]);
+  const sent = [];
+  ctx.chrome.runtime.sendMessage = async (msg) => {
+    if (msg.action !== 'getAnswer') return { success: true }; // e.g. the Submit click fallback
+    sent.push(msg);
+    return { success: true, rowAnswers: [{ index: 0, option: 'root' }, { index: 1, option: '262144' }, { index: 2, option: 'current working' }] };
+  };
+
+  const result = await ctx.walkTopicSections({ clickResources: false, answerSurveys: true, aiProvider: 'chatgpt-web' });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].rows[0].prompt, /tcpdump/);
+  assert.match(sent[0].rows[0].prompt, /With privileges, it will capture/);
+  assert.deepEqual([...sent[0].rows[0].options], ['admin', 'guest', 'root']);
+  assert.deepEqual(clicked, ['root', '262144', 'current working']);
+  assert.deepEqual([...result.skipped], []);
+});
+
+test('a wrong Skills Check answer is fixed from "Show correct answer", then Reset, re-pick and Submit', async () => {
+  // Confirmed live (Ethical Hacker 3.2.10): the AI chose "0" bytes; the
+  // correct answer shown is 262144. A wrong submit leaves the part incomplete.
+  const truth = ['root', '262144', 'current working'];
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Skills Check' });
+  const comp = makeElement({ tagName: 'DIV', className: 'component is-full', textContent: 'tcpdump' });
+  let submitted = false;
+  const blanks = [['admin', 'guest', 'root'], ['0', '64', '262144'], ['current working', 'kali/home/']].map((opts) => {
+    const btn = makeElement({ tagName: 'BUTTON', className: 'dropdown__btn js-dropdown-btn', textContent: 'Please select an option.' });
+    Object.defineProperty(btn, 'textContent', { get() { return this.label ? `selected ${this.label}` : 'Please select an option.'; } });
+    const items = opts.map((o, j) => {
+      const li = makeElement({ tagName: 'LI', className: 'dropdown__item js-dropdown-list-item', textContent: `${o} , ${j + 1} of ${opts.length}, not selected` });
+      li.click = () => { if (!submitted) btn.label = o; };
+      return li;
+    });
+    const slot = makeElement({ tagName: 'DIV', className: 'fillblanks__select-container', children: [btn, ...items] });
+    slot.btn = btn;
+    return slot;
+  });
+  const submit = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Submit' });
+  Object.defineProperty(submit, 'disabled', { get() { return submitted || blanks.some((b) => !b.btn.label); } });
+  submit.click = () => {
+    submitted = true;
+    if (blanks.every((b, i) => b.btn.label === truth[i])) { comp.classList.add('is-complete'); heading.classList.remove('is-incomplete'); }
+  };
+  const reset = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Reset' });
+  reset.click = () => { submitted = false; blanks.forEach((b) => { b.btn.label = null; }); };
+  const show = makeElement({ tagName: 'BUTTON', className: 'btn__action', textContent: 'Show correct answer' });
+  show.click = () => { if (submitted) blanks.forEach((b, i) => { b.btn.label = truth[i]; }); };
+  const view = makeElement({ tagName: 'FILLBLANKS-VIEW', textContent: 'What will this tcpdump statement do?', children: [comp, ...blanks, submit, reset, show] });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [heading, view] })]);
+  ctx.chrome.runtime.sendMessage = async (msg) => {
+    if (msg.action !== 'getAnswer') return { success: true };
+    return { success: true, rowAnswers: [{ index: 0, option: 'root' }, { index: 1, option: '0' }, { index: 2, option: 'current working' }] };
+  };
+
+  await ctx.handleTableDropdownSection([view], 'chatgpt-web');
+  assert.equal(comp.classList.contains('is-complete'), true);
+});
+
+test('with no AI, a Skills Check is guessed and then fixed from "Show correct answer"', async () => {
+  const truth = ['root', '262144'];
+  const comp = makeElement({ tagName: 'DIV', className: 'component is-full', textContent: 'q' });
+  let submitted = false;
+  const blanks = [['admin', 'root'], ['0', '262144']].map((opts) => {
+    const btn = makeElement({ tagName: 'BUTTON', className: 'dropdown__btn js-dropdown-btn', textContent: 'Please select an option.' });
+    Object.defineProperty(btn, 'textContent', { get() { return this.label ? `selected ${this.label}` : 'Please select an option.'; } });
+    const items = opts.map((o) => {
+      const li = makeElement({ tagName: 'LI', className: 'dropdown__item js-dropdown-list-item', textContent: o });
+      li.click = () => { if (!submitted) btn.label = o; };
+      return li;
+    });
+    const slot = makeElement({ tagName: 'DIV', className: 'fillblanks__select-container', children: [btn, ...items] });
+    slot.btn = btn;
+    return slot;
+  });
+  const submit = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Submit' });
+  Object.defineProperty(submit, 'disabled', { get() { return submitted || blanks.some((b) => !b.btn.label); } });
+  submit.click = () => { submitted = true; if (blanks.every((b, i) => b.btn.label === truth[i])) comp.classList.add('is-complete'); };
+  const reset = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Reset' });
+  reset.click = () => { submitted = false; blanks.forEach((b) => { b.btn.label = null; }); };
+  const show = makeElement({ tagName: 'BUTTON', className: 'btn__action', textContent: 'Show correct answer' });
+  show.click = () => { if (submitted) blanks.forEach((b, i) => { b.btn.label = truth[i]; }); };
+  const view = makeElement({ tagName: 'FILLBLANKS-VIEW', textContent: 'q', children: [comp, ...blanks, submit, reset, show] });
+  const { ctx } = buildWalkerIframe([makeElement({ tagName: 'DIV', className: 'block', children: [view] })]);
+  ctx.chrome.runtime.sendMessage = async (msg) => {
+    if (msg.action === 'getAnswer') throw new Error('no AI call expected');
+    return { success: true };
+  };
+
+  await ctx.handleTableDropdownSection([view], null);
+  assert.equal(comp.classList.contains('is-complete'), true);
+});
+
+test('dropdownItemText strips the screen-reader suffix even when it spans a line break', () => {
+  const { ctx } = buildWalkerIframe([]);
+  // Confirmed live (Ethical Hacker 3.2.10): "root\n   , 3  of  3, not selected\n "
+  const li = makeElement({ tagName: 'LI', textContent: 'root\n                  , 3  of  3, not selected\n   ' });
+  assert.equal(ctx.dropdownItemText(li), 'root');
+  const plain = makeElement({ tagName: 'LI', textContent: 'current working' });
+  assert.equal(ctx.dropdownItemText(plain), 'current working');
 });
