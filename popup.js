@@ -7,12 +7,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   const geminiModelSelect = document.getElementById('geminiModel');
   const autoSolveApiCheckbox = document.getElementById('autoSolveApi');
   const walkClickResourcesCheckbox = document.getElementById('walkClickResources');
+  const walkAiProviderSelect = document.getElementById('walkAiProvider');
+  const walkAnswerSurveysCheckbox = document.getElementById('walkAnswerSurveys');
+  const walkSolveQuizzesCheckbox = document.getElementById('walkSolveQuizzes');
+  const walkSubmitQuizzesCheckbox = document.getElementById('walkSubmitQuizzes');
   const saveBtn = document.getElementById('saveBtn');
   const statusDiv = document.getElementById('status');
   const testOpenAiBtn = document.getElementById('testOpenAi');
   const testGeminiBtn = document.getElementById('testGemini');
   const openAiStatus = document.getElementById('openAiStatus');
   const geminiStatus = document.getElementById('geminiStatus');
+
+  const versionEl = document.getElementById('version');
+  if (versionEl) versionEl.textContent = `v${chrome.runtime.getManifest().version}`;
 
   // Load saved settings
   const settings = await chrome.storage.sync.get([
@@ -21,6 +28,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     'geminiModel',
     'autoSolveApi',
     'walkClickResources',
+    'walkAiProvider',
+    'walkAnswerSurveys',
+    'walkSolveQuizzes',
+    'walkSubmitQuizzes',
   ]);
 
   if (settings.openAiApiKey) {
@@ -40,6 +51,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   autoSolveApiCheckbox.checked = Boolean(settings.autoSolveApi);
   walkClickResourcesCheckbox.checked = Boolean(settings.walkClickResources);
+  const savedWalkAi = settings.walkAiProvider || 'auto';
+  walkAiProviderSelect.value = [...walkAiProviderSelect.options].some((opt) => opt.value === savedWalkAi)
+    ? savedWalkAi
+    : 'auto';
+  walkAnswerSurveysCheckbox.checked = Boolean(settings.walkAnswerSurveys);
+  walkSolveQuizzesCheckbox.checked = settings.walkSolveQuizzes !== false;
+  walkSubmitQuizzesCheckbox.checked = Boolean(settings.walkSubmitQuizzes);
 
   // Save settings
   saveBtn.addEventListener('click', async () => {
@@ -48,6 +66,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     const geminiModel = geminiModelSelect.value || DEFAULT_GEMINI_MODEL;
     const autoSolveApi = autoSolveApiCheckbox.checked;
     const walkClickResources = walkClickResourcesCheckbox.checked;
+    const walkAiProvider = walkAiProviderSelect.value || 'auto';
+    const walkAnswerSurveys = walkAnswerSurveysCheckbox.checked;
+    const walkSolveQuizzes = walkSolveQuizzesCheckbox.checked;
+    const walkSubmitQuizzes = walkSubmitQuizzesCheckbox.checked;
 
     try {
       await chrome.storage.sync.set({
@@ -56,9 +78,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         geminiModel,
         autoSolveApi,
         walkClickResources,
+        walkAiProvider,
+        walkAnswerSurveys,
+        walkSolveQuizzes,
+        walkSubmitQuizzes,
       });
 
-      showStatus('Settings saved successfully!', 'success');
+      showStatus('Settings saved.', 'success');
     } catch (error) {
       showStatus('Error saving settings: ' + error.message, 'error');
     }
@@ -140,7 +166,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   function showStatus(message, type) {
     statusDiv.textContent = message;
     statusDiv.className = 'status ' + type;
-    statusDiv.style.display = 'block';
+    statusDiv.style.display = 'flex';
 
     if (type === 'success') {
       setTimeout(() => {
