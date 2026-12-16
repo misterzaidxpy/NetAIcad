@@ -371,8 +371,8 @@
         <input type="checkbox" id="walkAnswerSurveys" />
         <span class="bubble"><svg class="scribble" viewBox="0 0 40 40" aria-hidden="true"><path d="M8 11 29 5 5 18 35 10 5 25 35 17 6 32 34 24 12 37 30 33"/></svg></span>
         <span>
-          <span class="toggle-name">Answer Lab Surveys with Neutral</span>
-          <span class="toggle-hint">Every rating gets the middle option and is sent to Cisco as feedback.</span>
+          <span class="toggle-name">Answer surveys</span>
+          <span class="toggle-hint">Lab Surveys get the middle option (Neutral); the End of Course Survey gets random answers. Both are sent to Cisco as feedback.</span>
         </span>
       </label>
       <label class="toggle" for="walkClickResources">
@@ -395,6 +395,16 @@
           <span class="toggle-hint">The GPT and Gemini buttons keep answering until the quiz ends. Click again to stop.</span>
         </span>
       </label>
+    </div>
+
+    <div class="field marked">
+      <label class="label" for="quizPace">Pause between questions <span>· quizzes</span></label>
+      <select id="quizPace">
+        <option value="fast">Fast (no extra pause)</option>
+        <option value="normal">Normal (about 3 seconds)</option>
+        <option value="slow">Slow (6 to 10 seconds, varied)</option>
+      </select>
+      <p class="hint">Applies to the quiz buttons and to quizzes in the module walk.</p>
     </div>
 
     <details class="field keys marked">

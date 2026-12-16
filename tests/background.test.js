@@ -271,3 +271,12 @@ test('chatgptWebAutomationInPage scrolls a long chat to the bottom so the newest
   const result = await runChatGptInPage(fakeChatGptPage({ oldReplyText: 'D', newReplyText: 'C', markup: 'current', virtualized: true }));
   assert.deepEqual({ ...result }, { success: true, text: 'C' });
 });
+
+test('chatgptWebAutomationInPage picks up a quick reply within 3 seconds', async () => {
+  const page = fakeChatGptPage({ oldReplyText: 'A', newReplyText: 'C', markup: 'current', streamingPolls: 1 });
+  const result = await runChatGptInPage(page);
+  assert.deepEqual({ ...result }, { success: true, text: 'C' });
+  // The fake clock advances by every pause the routine takes (typing check,
+  // send, polls): it used to take 1.5s before the first check and 1s per poll.
+  assert.ok(page.Date.now() < 3000, `took ${page.Date.now()}ms of waiting`);
+});

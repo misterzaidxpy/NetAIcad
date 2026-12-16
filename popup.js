@@ -6,6 +6,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const geminiApiKeyInput = document.getElementById('geminiApiKey');
   const geminiModelSelect = document.getElementById('geminiModel');
   const autoSolveApiCheckbox = document.getElementById('autoSolveApi');
+  const quizPaceSelect = document.getElementById('quizPace');
   const walkClickResourcesCheckbox = document.getElementById('walkClickResources');
   const walkAiProviderSelect = document.getElementById('walkAiProvider');
   const walkAnswerSurveysCheckbox = document.getElementById('walkAnswerSurveys');
@@ -27,6 +28,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     'geminiApiKey',
     'geminiModel',
     'autoSolveApi',
+    'quizPace',
     'walkClickResources',
     'walkAiProvider',
     'walkAnswerSurveys',
@@ -50,6 +52,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   autoSolveApiCheckbox.checked = Boolean(settings.autoSolveApi);
+  const savedPace = settings.quizPace || 'fast';
+  quizPaceSelect.value = [...quizPaceSelect.options].some((opt) => opt.value === savedPace) ? savedPace : 'fast';
   walkClickResourcesCheckbox.checked = Boolean(settings.walkClickResources);
   const savedWalkAi = settings.walkAiProvider || 'auto';
   walkAiProviderSelect.value = [...walkAiProviderSelect.options].some((opt) => opt.value === savedWalkAi)
@@ -65,6 +69,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const geminiApiKey = geminiApiKeyInput.value.trim();
     const geminiModel = geminiModelSelect.value || DEFAULT_GEMINI_MODEL;
     const autoSolveApi = autoSolveApiCheckbox.checked;
+    const quizPace = quizPaceSelect.value || 'fast';
     const walkClickResources = walkClickResourcesCheckbox.checked;
     const walkAiProvider = walkAiProviderSelect.value || 'auto';
     const walkAnswerSurveys = walkAnswerSurveysCheckbox.checked;
@@ -77,6 +82,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         geminiApiKey,
         geminiModel,
         autoSolveApi,
+        quizPace,
         walkClickResources,
         walkAiProvider,
         walkAnswerSurveys,
