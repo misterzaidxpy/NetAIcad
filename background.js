@@ -198,23 +198,27 @@ async function chatgptWebAutomationInPage(prompt, replyTimeoutMs = 45000) {
   // stopped following the conversation, so the new reply was never added to
   // the page and the wait timed out although ChatGPT had answered. Bring the
   // view to the bottom before every read.
+  // Returns true when the view wasn't at the bottom (so newer messages are
+  // still being added to the page).
   function scrollToLatest() {
     const button = query(['button[aria-label="Scroll to bottom"]', '[data-testid="scroll-to-bottom"]']);
     if (button) {
       button.click();
-      return;
+      return true;
     }
     const turns = document.querySelectorAll('[data-content-search-unit-key], [data-message-author-role]');
     const last = turns.length ? turns[turns.length - 1] : null;
     if (last && typeof last.scrollIntoView === 'function') last.scrollIntoView({ block: 'end' });
+    return false;
   }
 
   // Remember the last reply before sending so it is never mistaken for the
   // new one. The scrolled-to messages are added a moment after the scroll,
   // so wait for them first: otherwise the previous question's reply could
   // show up later and be taken for this question's answer.
-  scrollToLatest();
-  await new Promise((r) => setTimeout(r, 600));
+  if (scrollToLatest()) {
+    await new Promise((r) => setTimeout(r, 600));
+  }
   const replyBefore = lastReply();
   const keyBefore = turnKey(replyBefore);
 
@@ -224,7 +228,11 @@ async function chatgptWebAutomationInPage(prompt, replyTimeoutMs = 45000) {
   } else {
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   }
-  await new Promise((r) => setTimeout(r, 1500));
+  // Quick checks (like vu-bypass's tuned loop): a short reply is usually
+  // ready within a couple of seconds, and the old 1.5s start plus 1s polls
+  // added ~2s per quiz question. Two unchanged reads in a row, with no Stop
+  // button, still mean the reply is finished.
+  await new Promise((r) => setTimeout(r, 600));
 
   const deadline = Date.now() + replyTimeoutMs;
   let lastText = '';
@@ -246,7 +254,7 @@ async function chatgptWebAutomationInPage(prompt, replyTimeoutMs = 45000) {
       stableCount = 0;
     }
     lastText = currentText;
-    await new Promise((r) => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, 400));
   }
 
   if (isReplying()) {
@@ -301,7 +309,7 @@ async function geminiWebAutomationInPage(prompt) {
   } else {
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   }
-  await new Promise((r) => setTimeout(r, 1500));
+  await new Promise((r) => setTimeout(r, 600));
 
   const deadline = Date.now() + 45000;
   let lastText = '';
@@ -321,7 +329,7 @@ async function geminiWebAutomationInPage(prompt) {
       stableCount = 0;
     }
     lastText = currentText;
-    await new Promise((r) => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, 400));
   }
 
   return lastText ? { success: true, text: lastText } : { success: false, error: 'timeout-no-response' };

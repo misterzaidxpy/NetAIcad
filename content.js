@@ -180,7 +180,10 @@ function untilStopped(promise) {
 // quiz's radio buttons) ignore synthetic JS `.click()` events, so if `verify`
 // doesn't report success after a plain click, this falls back to a
 // chrome.debugger-dispatched trusted click via the background script.
-async function robustClick(element, verify) {
+// With { trustedFirst: true } (quiz options), the trusted click goes first:
+// a plain click never registers there, and trying it first cost a 0.5s wait
+// on every option. A plain click is still tried if the trusted one fails.
+async function robustClick(element, verify, { trustedFirst = false } = {}) {
   if (!element || isStopRequested()) return false;
 
   if (element.scrollIntoView) {
@@ -189,6 +192,19 @@ async function robustClick(element, verify) {
     // usually already on/near screen), so it only needs a single paint to
     // settle before clicking — not a fixed guess.
     await new Promise((r) => requestAnimationFrame(r));
+  }
+
+  if (trustedFirst && verify) {
+    try {
+      const { x, y } = getAbsolutePageRect(element);
+      const cdpResult = await chrome.runtime.sendMessage({ action: 'robustClickCdp', x, y });
+      if (cdpResult && cdpResult.success && (await waitFor(verify, 500, 30))) return true;
+    } catch (error) {
+      console.error('❌ robustClickCdp message failed:', error);
+    }
+    if (isStopRequested()) return false;
+    element.click();
+    return waitFor(verify, 500, 30);
   }
 
   element.click();
@@ -433,6 +449,22 @@ function extractMcqQuestionData() {
       }
     }
 
+    // Graded quizzes are a sideways carousel that keeps every question
+    // mounted and "visible" by CSS. Confirmed live (Ethical Hacker 5.3.3):
+    // with question 2 (object matching) on screen, the previous question's
+    // mcq-view, ~28000px off to the side, was read and answered again.
+    // Prefer mcq-views actually on screen; if none is but another question
+    // type is, this is not an mcq question.
+    const onScreenMcq = visibleMcqViews.filter((m) => isHorizontallyOnScreen(m, document));
+    if (onScreenMcq.length > 0) {
+      visibleMcqViews = onScreenMcq;
+    } else if (
+      findInShadowDOM('object-matching-view, .matching__widget', document).some((el) => isHorizontallyOnScreen(el, document))
+    ) {
+      console.log('ℹ️ Another question type is on screen; not an mcq question.');
+      return null;
+    }
+
     // Strategy 2: Pick the LAST visible mcq-view (the current question)
     if (visibleMcqViews.length > 0) {
       mcqViewElement = visibleMcqViews[visibleMcqViews.length - 1];
@@ -646,9 +678,70 @@ function extractMatchingQuestionData() {
 // Both extractors are actually synchronous internally — kept as a plain
 // function (not async) so it can be called from inside a waitFor()
 // predicate, which checks its return value without awaiting it.
+// True when at least 60% of `el`'s width is inside its window. Graded
+// quizzes are a sideways carousel: other questions sit far off to the side,
+// and right after Submit the previous question is still sliding out
+// (confirmed live, Ethical Hacker 5.3.3: read 0.15s after Submit, question 6
+// was still mostly on screen and got read again instead of question 7).
+// Without layout information, assume on screen.
+function isHorizontallyOnScreen(el, doc) {
+  const view = doc && doc.defaultView;
+  if (!view || !view.innerWidth || typeof el.getBoundingClientRect !== 'function') return true;
+  const r = el.getBoundingClientRect();
+  if (!r.width && !r.height) return true;
+  const right = r.right !== undefined ? r.right : r.left + r.width;
+  const shown = Math.min(right, view.innerWidth) - Math.max(r.left, 0);
+  return shown > 0 && shown >= Math.min(r.width, view.innerWidth) * 0.6;
+}
+
+// Object matching in a graded quiz (confirmed live, Ethical Hacker 5.3.3:
+// "Match the port type and number with the respective NetBIOS protocol
+// service", categories A-E on the left, options on the right). Each option
+// is a row whose choices are the category texts; the AI request is the same
+// matching request the dropdown questions use.
+function extractObjectMatchingQuestionData() {
+  const view = findInShadowDOM('object-matching-view', document).find(
+    (v) => isElementVisible(v, document) && isHorizontallyOnScreen(v, document)
+  );
+  if (!view) return null;
+  const textOf = (b) => ((findInShadowDOM('.category-item-text', b)[0] || {}).textContent || '').replace(/\s+/g, ' ').trim();
+  const cats = findInShadowDOM('button.objectMatching-category-item', view);
+  const opts = findInShadowDOM('button.objectMatching-option-item', view);
+  if (cats.length < 2 || opts.length < 2) return null;
+  const catTexts = cats.map(textOf);
+  const question = findInShadowDOM('.component__body-inner, .component__instruction-inner', view)
+    .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n');
+  const rows = opts.map((o, index) => ({
+    index,
+    prompt: index === 0 && question ? `${question}\n\nMatch: ${textOf(o)}` : `Match: ${textOf(o)}`,
+    options: catTexts,
+  }));
+  return { isMatching: true, isObjectMatching: true, rows, categories: cats, optionButtons: opts, containerElement: view };
+}
+
+// Clicks each AI-chosen category, then its option, then submits.
+async function selectAndSubmitObjectMatchingAnswer(questionData, rowAnswers) {
+  const textOf = (b) => ((findInShadowDOM('.category-item-text', b)[0] || {}).textContent || '').replace(/\s+/g, ' ').trim();
+  for (const answer of rowAnswers) {
+    if (isStopRequested()) return false;
+    const option = questionData.optionButtons[answer.index];
+    const category = questionData.categories.find((c) => textOf(c) === String(answer.option || '').trim());
+    if (!option || !category) continue;
+    category.click();
+    await delay(150);
+    option.click();
+    await delay(150);
+  }
+  return clickSubmitIfEnabled();
+}
+
 function extractQuestionDataSync() {
   const mcqData = extractMcqQuestionData();
   if (mcqData) return mcqData;
+  const objectMatching = extractObjectMatchingQuestionData();
+  if (objectMatching) return objectMatching;
   return extractMatchingQuestionData();
 }
 
@@ -866,7 +959,7 @@ async function selectAndSubmitMcqAnswer(questionData, indices) {
     if (!option || !option.element) continue;
     const input = option.element.querySelector('input');
     if (input && input.checked) continue;
-    await robustClick(option.element, () => !input || input.checked);
+    await robustClick(option.element, () => !input || input.checked, { trustedFirst: true });
   }
   return clickSubmitIfEnabled();
 }
@@ -1135,7 +1228,10 @@ async function fetchAndApplyAnswer(questionData, modelType) {
 
   let submitted;
   let answerCount;
-  if (questionData.isMatching) {
+  if (questionData.isObjectMatching) {
+    submitted = await selectAndSubmitObjectMatchingAnswer(questionData, response.rowAnswers);
+    answerCount = response.rowAnswers.length;
+  } else if (questionData.isMatching) {
     highlightMatchingAnswer(response.rowAnswers);
     submitted = await selectAndSubmitMatchingAnswer(response.rowAnswers);
     answerCount = response.rowAnswers.length;
@@ -1187,6 +1283,14 @@ function getProviderDisplayName(modelType) {
 // reports progress through onProgress and returns a summary; showing it is
 // up to the caller. With submitAssessment, the final "Submit my assessment"
 // screen is submitted too; otherwise the loop stops there for review.
+// Extra pause between quiz questions, from the popup's "Pause between
+// questions" setting. Fast (the default) adds nothing.
+function quizPacePauseMs(pace, random = Math.random) {
+  if (pace === 'normal') return 3000;
+  if (pace === 'slow') return 6000 + Math.floor(random() * 4000);
+  return 0;
+}
+
 async function runQuizSolveLoop(modelType, { onProgress = () => {}, submitAssessment = false } = {}) {
   const providerLabel = getProviderDisplayName(modelType);
   let solvedCount = 0;
@@ -1195,6 +1299,8 @@ async function runQuizSolveLoop(modelType, { onProgress = () => {}, submitAssess
   if (!chrome.runtime || !chrome.runtime.id) {
     throw new Error('Extension was reloaded — this page still has the old version. Refresh this tab and try again.');
   }
+  const { quizPace = 'fast' } =
+    chrome.storage && chrome.storage.sync ? await chrome.storage.sync.get({ quizPace: 'fast' }) : {};
 
   const atSubmissionScreen = async (total) => {
     const counted = total ? `${solvedCount} of ${total}` : `${solvedCount}`;
@@ -1269,7 +1375,14 @@ async function runQuizSolveLoop(modelType, { onProgress = () => {}, submitAssess
       return summary(`Solved ${solvedCount} question(s) — stopped (next question didn't load).`);
     }
 
-    await delay(600);
+    // Wait until a different question is the one on screen (the carousel
+    // slide takes a moment), then the optional pause from the popup.
+    await waitFor(() => {
+      if (isOnQuizSubmissionScreen(document)) return true;
+      const next = extractQuestionDataSync();
+      return !!next && questionSignature(next) !== prevSignature;
+    }, 3000, 100);
+    await delay(150 + quizPacePauseMs(quizPace));
   }
   return summary(`Stopped by user after ${solvedCount} question(s).`, { stopped: true });
 }
@@ -3132,11 +3245,11 @@ async function handleVideoSection(sectionElements) {
         findInShadowDOM('button', scope).find((b) => /^play\b/i.test((b.getAttribute('aria-label') || '').trim()));
       if (!playButton) continue;
       playButton.click();
-      await waitFor(() => !!(video = findInShadowDOM('video', scope)[0]), 10000, 100);
+      await waitFor(() => !!(video = findInShadowDOM('video', scope)[0]), 6000, 100);
     }
     if (!video) continue;
 
-    await waitFor(() => Number.isFinite(video.duration) && video.duration > 0, 10000, 100);
+    await waitFor(() => Number.isFinite(video.duration) && video.duration > 0, 5000, 100);
     if (!(video.duration > 0)) continue;
 
     video.muted = true;
@@ -3149,7 +3262,9 @@ async function handleVideoSection(sectionElements) {
       // Autoplay refusal: the waitFor below just times out and the section
       // is listed for review.
     }
-    await waitFor(() => video.ended, 15000, 100);
+    // Never watched in full: if the last seconds don't play to an end
+    // quickly, the video is left for manual review.
+    await waitFor(() => video.ended, 8000, 100);
     if (isStopRequested()) {
       if (typeof video.pause === 'function') video.pause();
       break;
@@ -3492,8 +3607,10 @@ function findQuizStartButton() {
   const doc = getAccessibleIframeDoc(getContentIframe());
   if (!doc) return null;
   const startScreens = findInShadowDOM('adaptive-start-screen-view', doc);
+  // Confirmed live (Ethical Hacker 4.6.3): Start can be a
+  // <div class="start-button" role="button">, not a <button>.
   return (
-    findInShadowDOMMulti('button', startScreens).find(
+    findInShadowDOMMulti('button, [role="button"], .start-button', startScreens).find(
       (b) =>
         !b.disabled &&
         /^(?:start|retake|resume|continue|iniciar|come[cç]ar|comenzar|continuar|refazer|retomar)\b/i.test((b.textContent || '').trim())
@@ -3557,8 +3674,29 @@ async function solveOutlineQuizzes(settings) {
   return lines;
 }
 
+// Articles whose headings all show complete can still have unfinished parts:
+// confirmed live (Ethical Hacker 4.4.8 Lab), the lab launcher and the video
+// were incomplete, so the sidebar item stayed "in progress" while the walker,
+// which only visits incomplete headings, never looked at it. After the
+// headings, play unfinished videos and do the reading pass (scroll, lab
+// launchers, popups) on every such article.
+async function sweepUnfinishedArticles(doc) {
+  const isReal = (c) => c.classList.contains('is-full') || c.classList.contains('is-left') || c.classList.contains('is-right');
+  const unfinished = (root) => findInShadowDOM('.component', root).some((c) => isReal(c) && !c.classList.contains('is-complete'));
+  const articles = findInShadowDOM('article-view', doc).filter(unfinished);
+  for (const article of articles) {
+    if (isStopRequested()) return;
+    const videos = findInShadowDOM('media-view', article).filter(unfinished);
+    if (videos.length > 0) await handleVideoSection(videos);
+    if (isStopRequested()) return;
+    await handleReadingSection([article]);
+    await closeOpenPopups(doc);
+  }
+}
+
 async function walkTopicSections(options = {}) {
   const skipped = [];
+  const skippedHeadings = [];
   const needsStored =
     options.clickResources === undefined || options.answerSurveys === undefined || options.aiProvider === undefined;
   const stored = needsStored ? await getWalkerSettings() : {};
@@ -3595,7 +3733,14 @@ async function walkTopicSections(options = {}) {
       (h) => h.classList.contains('is-incomplete') && !h.dataset.aiWalkerSkipped
     );
     if (!nextIncomplete) {
-      return { skipped, reachedQuiz: false, stopped: false };
+      await sweepUnfinishedArticles(contentDoc);
+      // Confirmed live (3.2.10, 4.4.7): a lab title only completes after its
+      // Skills Check further down, so it was listed although it ended
+      // complete. Keep only what is still incomplete now.
+      const stillOpen = skipped.filter(
+        (_, i) => !skippedHeadings[i] || skippedHeadings[i].classList.contains('is-incomplete')
+      );
+      return { skipped: stillOpen, reachedQuiz: false, stopped: isStopRequested() };
     }
 
     const sectionName = getHeadingText(nextIncomplete) || nextIncomplete.textContent.trim().replace(/^(Incomplete|Incompleto)\s*/i, '');
@@ -3621,6 +3766,7 @@ async function walkTopicSections(options = {}) {
     if (isSurveyName(sectionName)) {
       if (!answerSurveys) {
         skipped.push(`${sectionName} (survey — skipped)`);
+        skippedHeadings.push(nextIncomplete);
         nextIncomplete.dataset.aiWalkerSkipped = 'true';
         continue;
       }
@@ -3643,6 +3789,7 @@ async function walkTopicSections(options = {}) {
       await waitFor(() => !nextIncomplete.classList.contains('is-incomplete'), 3000, 50);
       if (nextIncomplete.classList.contains('is-incomplete')) {
         skipped.push(`${sectionName} (resource — skipped)`);
+        skippedHeadings.push(nextIncomplete);
         nextIncomplete.dataset.aiWalkerSkipped = 'true';
       }
       continue;
@@ -3701,12 +3848,65 @@ async function walkTopicSections(options = {}) {
       // else was skipped. Listing it for review is just noise.
       if (!/^\d+\.\d+\.\s/.test(sectionName)) {
         skipped.push(sectionName);
+        skippedHeadings.push(nextIncomplete);
       }
       nextIncomplete.dataset.aiWalkerSkipped = 'true';
     }
   }
 
   throw new Error('Module walker stopped after 200 sections — this looks like a loop, aborting to be safe.');
+}
+
+// End of Course Survey (opt-in with the "answer surveys" setting; confirmed
+// live on Ethical Hacker): 8 single-choice questions (mcq-view), a rating
+// grid (likert-view: rows with role="radiogroup", choices role="radio"), a
+// 0-10 score (surveyrating-view) and one Submit for the whole survey. Every
+// question gets a random choice, then the survey is submitted.
+async function fillCourseSurvey(doc, random = Math.random) {
+  if (!doc) return false;
+  const pick = (list) => list[Math.min(list.length - 1, Math.floor(random() * list.length))];
+  await waitFor(() => findInShadowDOM('mcq-view, likert-view, surveyrating-view', doc).length > 0, 10000, 200);
+
+  for (const mcq of findInShadowDOM('mcq-view', doc)) {
+    if (isStopRequested()) return false;
+    const items = findInShadowDOM('.mcq__item', mcq);
+    const inputOf = (it) => findInShadowDOM('input', it)[0];
+    if (items.length === 0 || items.some((it) => inputOf(it) && inputOf(it).checked)) continue;
+    const item = pick(items);
+    const input = inputOf(item);
+    await robustClick(item, () => !input || input.checked, { trustedFirst: true });
+  }
+
+  for (const row of findInShadowDOM('likert-view', doc).flatMap((v) => findInShadowDOM('[role="radiogroup"]', v))) {
+    if (isStopRequested()) return false;
+    const choices = findInShadowDOM('[role="radio"]', row);
+    if (choices.length === 0 || choices.some((c) => c.getAttribute('aria-checked') === 'true')) continue;
+    const choice = pick(choices);
+    await robustClick(choice, () => choice.getAttribute('aria-checked') === 'true');
+  }
+
+  for (const scaleView of findInShadowDOM('surveyrating-view', doc)) {
+    if (isStopRequested()) return false;
+    const items = findInShadowDOM('.surveyrating__item', scaleView);
+    const inputOf = (it) => findInShadowDOM('input', it)[0];
+    if (items.length === 0 || items.some((it) => inputOf(it) && inputOf(it).checked)) continue;
+    const item = pick(items);
+    const input = inputOf(item);
+    await robustClick(item, () => !input || input.checked);
+  }
+
+  if (isStopRequested()) return false;
+  const submitViews = findInShadowDOM('assessment-single-submit-button-view', doc);
+  let submit = null;
+  await waitFor(() => {
+    submit = findInShadowDOMMulti('button', submitViews).find(
+      (b) => /^(?:submit|enviar)$/i.test((b.textContent || '').trim()) && !b.disabled && !b.classList.contains('is-disabled')
+    );
+    return !!submit;
+  }, 3000, 100);
+  if (!submit) return false;
+  await robustClick(submit);
+  return !isStopRequested();
 }
 
 async function startModuleWalk() {
@@ -3735,7 +3935,15 @@ async function startModuleWalk() {
     // name in the final "needs manual review" summary.
     allSkipped.push(...getLabPracticeTopicNamesInCurrentModule());
 
-    if (topics.length === 0) {
+    const walkerSettings = await getWalkerSettings();
+    // Unfinished End of Course Survey topics in this group, answered at
+    // random when the "answer surveys" setting is on (left out otherwise,
+    // as before).
+    const surveyTopics = walkerSettings.answerSurveys
+      ? getCurrentOutlineGroupTopics().filter((t) => !t.isCompleted && !t.isLocked && isSurveyName(t.name))
+      : [];
+
+    if (topics.length === 0 && surveyTopics.length === 0) {
       const summary =
         allSkipped.length > 0
           ? `Nothing left to auto-complete — ${allSkipped.length} need manual review (${allSkipped.join(', ')})`
@@ -3743,8 +3951,6 @@ async function startModuleWalk() {
       removeOverlayAfterDelay(summary);
       return;
     }
-
-    const walkerSettings = await getWalkerSettings();
 
     for (let i = 0; i < topics.length; i++) {
       const topic = topics[i];
@@ -3807,7 +4013,16 @@ async function startModuleWalk() {
       processedCount++;
     }
 
-    const quizText = quizResults.length > 0 ? ` Quizzes: ${quizResults.join('; ')}.` : '';
+    for (const surveyTopic of surveyTopics) {
+      if (moduleWalkState.stopRequested) return;
+      updateOverlay(`Answering ${surveyTopic.name}…`);
+      await openTopic(surveyTopic);
+      const answered = await fillCourseSurvey(getAccessibleIframeDoc(getContentIframe()));
+      if (moduleWalkState.stopRequested) return;
+      quizResults.push(`${surveyTopic.name}: ${answered ? 'answered at random and submitted' : "couldn't submit, needs manual work"}`);
+    }
+
+    const quizText = quizResults.length > 0 ? ` Quizzes and surveys: ${quizResults.join('; ')}.` : '';
     const summary =
       allSkipped.length > 0
         ? `Done — ${processedCount}/${topics.length} completed, ${allSkipped.length} need manual review (${allSkipped.join(', ')}).${quizText}`

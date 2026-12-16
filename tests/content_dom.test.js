@@ -1829,3 +1829,211 @@ test('dropdownItemText strips the screen-reader suffix even when it spans a line
   const plain = makeElement({ tagName: 'LI', textContent: 'current working' });
   assert.equal(ctx.dropdownItemText(plain), 'current working');
 });
+
+// --- Module 4 findings (Ethical Hacker) ---
+
+test('findQuizStartButton finds the Start "button" that is a div with role="button"', () => {
+  // Confirmed live (4.6.3): <div class="start-button start" role="button">Start</div>
+  const start = makeElement({ tagName: 'DIV', className: 'start-button start', attrs: { role: 'button' }, textContent: 'Start' });
+  const screen = makeElement({ tagName: 'ADAPTIVE-START-SCREEN-VIEW', children: [makeElement({ tagName: 'P', textContent: 'The exam consists of 25 questions.' }), start] });
+  const { ctx } = buildWalkerIframe([screen]);
+  assert.equal(ctx.findQuizStartButton(), start);
+});
+
+test('after the headings, walkTopicSections sweeps articles whose headings are done but parts are not', async () => {
+  // Confirmed live (4.4.8 Lab): every heading complete, but the lab launcher
+  // and the video were not, so the sidebar item stayed "in progress".
+  const heading = makeElement({ tagName: 'DIV', className: 'js-heading', textContent: '4.4.8 Lab - Using BeEF' });
+  const part = makeElement({ tagName: 'DIV', className: 'component is-full', textContent: 'Lab' });
+  const launchBtn = makeElement({ tagName: 'BUTTON', textContent: 'Lab - Using BeEF' });
+  launchBtn.click = () => part.classList.add('is-complete');
+  const launcher = makeElement({ tagName: 'PAGETRACER-VIEW', children: [part, launchBtn] });
+  const article = makeElement({ tagName: 'ARTICLE-VIEW', children: [makeElement({ tagName: 'DIV', className: 'article__header', children: [heading] }), launcher] });
+  const { ctx } = buildWalkerIframe([article]);
+
+  const result = await ctx.walkTopicSections({ clickResources: false, answerSurveys: true, aiProvider: null });
+  assert.equal(part.classList.contains('is-complete'), true);
+  assert.deepEqual([...result.skipped], []);
+});
+
+test('a section listed for review is dropped once it completes later in the same topic', async () => {
+  // Confirmed live (3.2.10, 4.4.7): the lab title only completes after its
+  // Skills Check further down, so it was listed although it ended complete.
+  const labHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: '4.4.7 Lab - Explore SET' });
+  const labBody = makeElement({ tagName: 'DIV', className: 'lab-intro', textContent: 'Use SET in Kali.' });
+  const checkHeading = makeElement({ tagName: 'DIV', className: 'js-heading is-incomplete', textContent: 'Skills Check' });
+  const checkBody = makeElement({ tagName: 'P', textContent: 'Read the results.' });
+  checkBody.scrollIntoView = () => {
+    checkHeading.classList.remove('is-incomplete');
+    labHeading.classList.remove('is-incomplete');
+  };
+  const { ctx } = buildWalkerIframe([
+    makeElement({ tagName: 'DIV', className: 'block', children: [labHeading, labBody] }),
+    makeElement({ tagName: 'DIV', className: 'block', children: [checkHeading, checkBody] }),
+  ]);
+  const result = await ctx.walkTopicSections({ clickResources: false, answerSurveys: true, aiProvider: null });
+  assert.deepEqual([...result.skipped], []);
+});
+
+test('robustClick with trustedFirst uses the trusted click straight away (quiz options)', async () => {
+  // Confirmed live: on quiz options a plain click never registers, so the
+  // old order cost a 0.5s wait on every option before the trusted click.
+  const { ctx } = buildWalkerIframe([]);
+  const order = [];
+  let checked = false;
+  const option = makeElement({ tagName: 'DIV', className: 'mcq__item' });
+  option.click = () => order.push('plain');
+  ctx.chrome.runtime.sendMessage = async (msg) => {
+    order.push(msg.action);
+    checked = true;
+    return { success: true };
+  };
+  const started = Date.now();
+  const ok = await ctx.robustClick(option, () => checked, { trustedFirst: true });
+  assert.equal(ok, true);
+  assert.deepEqual(order, ['robustClickCdp']);
+  assert.ok(Date.now() - started < 300, `took ${Date.now() - started}ms`);
+
+  // If the trusted click doesn't register, it still tries a plain click
+  const order2 = [];
+  const other = makeElement({ tagName: 'DIV', className: 'mcq__item' });
+  let picked = false;
+  other.click = () => { order2.push('plain'); picked = true; };
+  ctx.chrome.runtime.sendMessage = async (msg) => { order2.push(msg.action); return { success: false }; };
+  assert.equal(await ctx.robustClick(other, () => picked, { trustedFirst: true }), true);
+  assert.deepEqual(order2, ['robustClickCdp', 'plain']);
+});
+
+test('quizPacePauseMs: fast adds nothing, normal ~3s, slow 6 to 10s', () => {
+  const { ctx } = buildWalkerIframe([]);
+  assert.equal(ctx.quizPacePauseMs('fast'), 0);
+  assert.equal(ctx.quizPacePauseMs(undefined), 0);
+  assert.equal(ctx.quizPacePauseMs('normal'), 3000);
+  assert.equal(ctx.quizPacePauseMs('slow', () => 0), 6000);
+  assert.equal(ctx.quizPacePauseMs('slow', () => 0.999), 9996);
+});
+
+// --- Quiz: question shown in the carousel, object matching (Ethical Hacker 5.3.3) ---
+
+function buildQuizWithObjectMatching() {
+  // Confirmed live: question 1 (an mcq-view) stays mounted ~28000px off to
+  // the left while question 2, an object matching question, is on screen.
+  const offLeft = { left: -28000, top: 120, width: 1000, height: 300, right: -27000, bottom: 420 };
+  const onScreen = { left: 60, top: 120, width: 1000, height: 400, right: 1060, bottom: 520 };
+  const oldOpt = makeElement({ tagName: 'DIV', className: 'mcq__item', children: [makeElement({ tagName: 'INPUT', type: 'radio' })] });
+  const oldMcq = makeElement({ tagName: 'MCQ-VIEW', children: [makeElement({ tagName: 'DIV', className: 'mcq__body-inner', textContent: 'Old question 1?' }), oldOpt] });
+  oldMcq.getBoundingClientRect = () => offLeft;
+
+  const clicks = [];
+  const mk = (cls, letter, text) => {
+    const b = makeElement({ tagName: 'BUTTON', className: `base ${cls}`, children: [
+      makeElement({ tagName: 'DIV', className: 'category-item-number', textContent: letter }),
+      makeElement({ tagName: 'DIV', className: 'category-item-text', textContent: text }),
+    ] });
+    b.click = () => clicks.push(text);
+    return b;
+  };
+  const cats = [['A', 'TCP port 135'], ['B', 'UDP port 138'], ['C', 'UDP port 137']].map(([l, t]) => mk('objectMatching-category-item', l, t));
+  const opts = ['NetBIOS Datagram Service', 'MS-RPC', 'NetBIOS Name Service'].map((t) => mk('objectMatching-option-item', '', t));
+  const om = makeElement({ tagName: 'OBJECT-MATCHING-VIEW', children: [
+    makeElement({ tagName: 'DIV', className: 'component__body-inner', textContent: 'Match the port with the NetBIOS service.' }), ...cats, ...opts] });
+  om.getBoundingClientRect = () => onScreen;
+
+  let submitted = false;
+  const submit = makeElement({ tagName: 'BUTTON', className: 'submit-button', textContent: 'Submit' });
+  submit.click = () => { submitted = true; };
+  const label = makeElement({ tagName: 'DIV', className: 'question-label', textContent: '2 of 25 Questions' });
+  const toolbar = makeElement({ tagName: 'ASSESSMENT-TOOLBAR-VIEW', children: [label, submit] });
+  const doc = makeDoc({ bodyChildren: [makeElement({ tagName: 'APP-ROOT', children: [oldMcq, om, toolbar] })] });
+  doc.defaultView = { innerWidth: 1138, innerHeight: 546, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) };
+  const ctx = loadContentContext({ topDoc: doc });
+  return { ctx, clicks, isSubmitted: () => submitted };
+}
+
+test('extractQuestionDataSync reads the object matching question on screen, not the old mcq off-screen', () => {
+  const { ctx } = buildQuizWithObjectMatching();
+  const data = ctx.extractQuestionDataSync();
+  assert.equal(data && data.isObjectMatching, true);
+  assert.deepEqual([...data.rows].map((r) => r.options.length), [3, 3, 3]);
+  assert.match(data.rows[0].prompt, /Match the port/);
+  assert.match(data.rows[0].prompt, /NetBIOS Datagram Service/);
+  assert.deepEqual([...data.rows[0].options], ['TCP port 135', 'UDP port 138', 'UDP port 137']);
+});
+
+test('an object matching quiz answer clicks category then option for each pair and submits', async () => {
+  const { ctx, clicks, isSubmitted } = buildQuizWithObjectMatching();
+  ctx.chrome.runtime.sendMessage = async (msg) => {
+    if (msg.action !== 'getAnswer') return { success: true };
+    return { success: true, rowAnswers: [
+      { index: 0, option: 'UDP port 138' },
+      { index: 1, option: 'TCP port 135' },
+      { index: 2, option: 'UDP port 137' },
+    ] };
+  };
+  const data = ctx.extractQuestionDataSync();
+  const result = await ctx.fetchAndApplyAnswer(data, 'chatgpt-web');
+  assert.equal(result.success, true);
+  assert.deepEqual(clicks, [
+    'UDP port 138', 'NetBIOS Datagram Service',
+    'TCP port 135', 'MS-RPC',
+    'UDP port 137', 'NetBIOS Name Service',
+  ]);
+  assert.equal(isSubmitted(), true);
+});
+
+test('isHorizontallyOnScreen ignores a question still sliding out of the quiz carousel', () => {
+  const { ctx } = buildWalkerIframe([]);
+  const doc = { defaultView: { innerWidth: 1138 } };
+  const at = (left) => ({ getBoundingClientRect: () => ({ left, width: 1000, height: 300, right: left + 1000 }) });
+  assert.equal(ctx.isHorizontallyOnScreen(at(60), doc), true);       // settled on screen
+  assert.equal(ctx.isHorizontallyOnScreen(at(-28000), doc), false);  // far off to the side
+  // Confirmed live (5.3.3): 0.15s after Submit, question 6 was still mostly
+  // on screen while sliding out and got read again instead of question 7.
+  assert.equal(ctx.isHorizontallyOnScreen(at(-450), doc), false);    // 55% visible, leaving
+  assert.equal(ctx.isHorizontallyOnScreen(at(-300), doc), true);     // 70% visible
+});
+
+// --- End of Course Survey (Ethical Hacker): random answers, then Submit ---
+
+test('fillCourseSurvey answers every survey question at random and submits', async () => {
+  // Confirmed live: 8 mcq-view radio questions, a likert-view grid of
+  // [role=radiogroup] rows with [role=radio] buttons, a surveyrating-view
+  // 0-10 scale, and one Submit in assessment-single-submit-button-view.
+  const picked = [];
+  const mcqs = [5, 6, 9].map((n, q) => {
+    const items = Array.from({ length: n }, (_, i) => {
+      const input = makeElement({ tagName: 'INPUT', type: 'radio' });
+      const item = makeElement({ tagName: 'DIV', className: `mcq__item js-mcq-item item-${i}`, children: [input] });
+      item.click = () => { input.checked = true; picked.push(`mcq${q}:${i}`); };
+      return item;
+    });
+    return makeElement({ tagName: 'MCQ-VIEW', children: items });
+  });
+  const rows = [0, 1, 2, 3].map((r) => {
+    const btns = ['Very much', 'Quite a bit', 'Somewhat', 'Very little', 'Not at all', 'N/A'].map((label, i) => {
+      const b = makeElement({ tagName: 'BUTTON', className: 'component-item-text-color', attrs: { role: 'radio', 'aria-checked': 'false', 'aria-label': label } });
+      b.click = () => { b._attrs['aria-checked'] = 'true'; picked.push(`likert${r}:${i}`); };
+      return b;
+    });
+    return makeElement({ tagName: 'DIV', className: 'likert-item-wrapper', attrs: { role: 'radiogroup' }, children: btns });
+  });
+  const likert = makeElement({ tagName: 'LIKERT-VIEW', children: rows });
+  const scale = Array.from({ length: 11 }, (_, i) => {
+    const input = makeElement({ tagName: 'INPUT', type: 'radio' });
+    const item = makeElement({ tagName: 'DIV', className: 'surveyrating__item', textContent: String(i), children: [input] });
+    item.click = () => { input.checked = true; picked.push(`rating:${i}`); };
+    return item;
+  });
+  const rating = makeElement({ tagName: 'SURVEYRATING-VIEW', children: scale });
+  let submitted = false;
+  const submit = makeElement({ tagName: 'BUTTON', className: 'btn-text btn__action', textContent: 'Submit' });
+  submit.click = () => { submitted = true; };
+  const submitView = makeElement({ tagName: 'ASSESSMENT-SINGLE-SUBMIT-BUTTON-VIEW', children: [submit] });
+  const { ctx, iframeDoc } = buildWalkerIframe([...mcqs, likert, rating, submitView]);
+  ctx.chrome.runtime.sendMessage = async () => ({ success: false }); // trusted click unavailable: plain click fallback
+
+  const result = await ctx.fillCourseSurvey(iframeDoc, () => 0.5);
+  assert.equal(result, true);
+  assert.deepEqual(picked, ['mcq0:2', 'mcq1:3', 'mcq2:4', 'likert0:3', 'likert1:3', 'likert2:3', 'likert3:3', 'rating:5']);
+  assert.equal(submitted, true);
+});
